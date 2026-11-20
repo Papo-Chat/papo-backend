@@ -242,6 +242,15 @@ func (p *Peer) ownsClient(clientID string) bool {
 	return clientID != "" && p.signalingClient == clientID
 }
 
+// ownerClientID devolve a conexão dona do signaling deste peer, mesmo depois
+// de close(). Serve aos avisos de saída da sala, que precisam chegar a quem
+// estava na call depois que o peer já foi fechado.
+func (p *Peer) ownerClientID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.signalingClient
+}
+
 // sendToOwner envia um evento unicast à conexão dona do signaling deste peer.
 // A supressão para peers já encerrados é best-effort (não atômica), pois
 // SendToClient ocorre com p.mu solto; peer_id continua sendo a barreira

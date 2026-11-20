@@ -1633,3 +1633,48 @@ func TestLateLeaveCarriesOldPeerID(t *testing.T) {
 			leave.PeerID, old.id, joined.PeerID)
 	}
 }
+
+// --- voice_leave e voice-room-closed ---
+
+// TestLeaveReachesUserWithoutConnectVoice garante que quem sai da call recebe
+// o próprio voice_leave mesmo sem connect_voice. O voice_leave ia só à
+// audiência do canal (quem tem connect_voice agora); um usuário que perdeu a
+// permissão durante a call e saía nunca recebia a confirmação.
+func TestLeaveReachesUserWithoutConnectVoice(t *testing.T) {
+	cfg := &config.Config{
+		VoiceVideoCodec:         "vp8",
+		VoiceVideoSlots:         2,
+		VoiceAudioSlots:         2,
+		VoiceMaxRoomPeers:       10,
+		VoiceMaxRoomsPerUser:    1,
+		VoiceSignalRateLimit:    100,
+		VoiceSignalRateBurst:    100,
+		VoiceSubscribeRateLimit: 100,
+		VoiceSubscribeRateBurst: 100,
+		VoiceRoomCleanupGrace:   time.Hour,
+	}
+	leaves := make(chan string, 2)
+	m := testManager(t, cfg) // audiência vazia: ninguém tem connect_voice
+	m.signaler.SendToClient = func(clientID string, event any) {
+		if leave, ok := event.(VoiceLeave); ok && leave.UserID == "u" {
+			leaves <- clientID
+		}
+	}
+	defer m.Shutdown()
+
+	if err := m.Join("ch", "u", "conn"); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if err := m.Leave("ch", "u", "conn"); err != nil {
+		t.Fatalf("Leave: %v", err)
+	}
+
+	select {
+	case clientID := <-leaves:
+		if clientID != "conn" {
+			t.Fatalf("voice_leave foi para %q, esperado a conexão dona (conn)", clientID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("usuário sem connect_voice não recebeu o próprio voice_leave")
+	}
+}
