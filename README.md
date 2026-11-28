@@ -264,13 +264,14 @@ USE_FCM_RELAY=false
 
 #Um service account por projeto Firebase, separados por vírgula: o app_id de cada um é o project_id do arquivo,
 #e o app informa o mesmo valor ("app_id") em PUT /users/me/push-device. Nenhum nome precisa ser combinado.
-#GOOGLE_APPLICATION_CREDENTIALS, se definido, entra na lista.
+#GOOGLE_APPLICATION_CREDENTIALS só vale sem PUSH_FCM_CREDENTIALS e sem PUSH_FCM_RELAYS (servidor de um app só).
 PUSH_FCM_CREDENTIALS=/etc/papo/papo-mobile.json
 #Relay remoto, quando a credencial fica com quem mantém o app: um par "app_id=valor" por app.
 #PUSH_FCM_RELAYS=meu-fork-123=https://relay.example.com
 #PUSH_FCM_RELAY_TOKENS=meu-fork-123=troque-este-token
 #O backend recusa (400 push-app-unsupported) o registro de um app sem credencial.
-#PUSH_PROVIDERS, PUSH_PROVIDER_* e FCM_RELAY_URL/FCM_RELAY_TOKEN não são mais usados.
+#Obsoleto: PUSH_PROVIDERS ainda vale sem PUSH_FCM_CREDENTIALS (os arquivos de PUSH_PROVIDER_<NOME>_CREDENTIALS viram a lista).
+#Relays no formato antigo (FCM_RELAY_URL/FCM_RELAY_TOKEN, PUSH_PROVIDER_<NOME>_RELAY_*) impedem o papo-push de iniciar.
 ```
 
 ## API

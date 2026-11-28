@@ -41,10 +41,47 @@ func TestLoadApps(t *testing.T) {
 			[]RelayConfig{},
 		},
 		{
-			"GOOGLE_APPLICATION_CREDENTIALS entra na lista",
-			map[string]string{"PUSH_FCM_CREDENTIALS": "/a.json", "GOOGLE_APPLICATION_CREDENTIALS": "/g.json"},
-			[]string{"/a.json", "/g.json"},
+			"só GOOGLE_APPLICATION_CREDENTIALS vale como a credencial",
+			map[string]string{"GOOGLE_APPLICATION_CREDENTIALS": " /g.json "},
+			[]string{"/g.json"},
 			[]RelayConfig{},
+		},
+		{
+			"GOOGLE_APPLICATION_CREDENTIALS é ignorada com PUSH_FCM_CREDENTIALS",
+			map[string]string{"PUSH_FCM_CREDENTIALS": "/a.json", "GOOGLE_APPLICATION_CREDENTIALS": "credenciais"},
+			[]string{"/a.json"},
+			[]RelayConfig{},
+		},
+		{
+			"credenciais de PUSH_PROVIDERS viram a lista, na ordem, e GOOGLE_APPLICATION_CREDENTIALS é ignorada",
+			map[string]string{
+				"PUSH_PROVIDERS":                     " chris , desert-2 ,sem-credencial",
+				"PUSH_PROVIDER_CHRIS_CREDENTIALS":    "./c.json",
+				"PUSH_PROVIDER_DESERT_2_CREDENTIALS": " ./d.json ",
+				"GOOGLE_APPLICATION_CREDENTIALS":     "credenciais",
+			},
+			[]string{"./c.json", "./d.json"},
+			[]RelayConfig{},
+		},
+		{
+			"PUSH_FCM_CREDENTIALS vence PUSH_PROVIDERS",
+			map[string]string{
+				"PUSH_FCM_CREDENTIALS":            "/a.json",
+				"PUSH_PROVIDERS":                  "chris",
+				"PUSH_PROVIDER_CHRIS_CREDENTIALS": "/c.json",
+			},
+			[]string{"/a.json"},
+			[]RelayConfig{},
+		},
+		{
+			"GOOGLE_APPLICATION_CREDENTIALS é ignorada com PUSH_FCM_RELAYS",
+			map[string]string{
+				"PUSH_FCM_RELAYS":                "app-a=https://r",
+				"PUSH_FCM_RELAY_TOKENS":          "app-a=t",
+				"GOOGLE_APPLICATION_CREDENTIALS": "credenciais",
+			},
+			nil,
+			[]RelayConfig{{AppID: "app-a", URL: "https://r", Token: "t"}},
 		},
 		{
 			"relays com token, na ordem de PUSH_FCM_RELAYS",
@@ -91,9 +128,29 @@ func TestValidateApps(t *testing.T) {
 		},
 		{"nada configurado", map[string]string{}, "nenhum app de push configurado"},
 		{
-			"PUSH_PROVIDERS antigo é recusado",
-			map[string]string{"PUSH_PROVIDERS": "fcm", "PUSH_FCM_CREDENTIALS": "/a.json"},
-			"PUSH_PROVIDERS não é mais usado",
+			"PUSH_PROVIDERS com credenciais vale",
+			map[string]string{
+				"PUSH_PROVIDERS":                   "chris,desert",
+				"PUSH_PROVIDER_CHRIS_CREDENTIALS":  "/c.json",
+				"PUSH_PROVIDER_DESERT_CREDENTIALS": "/d.json",
+				"GOOGLE_APPLICATION_CREDENTIALS":   "credenciais",
+			},
+			"",
+		},
+		{
+			"relay de PUSH_PROVIDERS é recusado",
+			map[string]string{
+				"PUSH_PROVIDERS":                     "fcm,meu-fork",
+				"PUSH_PROVIDER_FCM_CREDENTIALS":      "/a.json",
+				"PUSH_PROVIDER_MEU_FORK_RELAY_URL":   "https://r",
+				"PUSH_PROVIDER_MEU_FORK_RELAY_TOKEN": "t",
+			},
+			"PUSH_PROVIDER_MEU_FORK_RELAY_URL não é mais usado",
+		},
+		{
+			"PUSH_PROVIDERS sem credencial nenhuma",
+			map[string]string{"PUSH_PROVIDERS": "fcm"},
+			"nenhum app de push configurado",
 		},
 		{
 			"FCM_RELAY_URL antigo é recusado",

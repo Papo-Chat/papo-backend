@@ -65,15 +65,20 @@ type Config struct {
 	DatabaseURL string
 
 	// FCMCredentials são os arquivos de service account do FCM direto, um por
-	// projeto Firebase (PUSH_FCM_CREDENTIALS e GOOGLE_APPLICATION_CREDENTIALS).
+	// projeto Firebase (PUSH_FCM_CREDENTIALS, ou GOOGLE_APPLICATION_CREDENTIALS
+	// quando não há PUSH_FCM_CREDENTIALS nem PUSH_FCM_RELAYS).
 	// O app_id de cada um é o project_id que o próprio arquivo traz.
 	FCMCredentials []string
 	// FCMRelays são os relays de PUSH_FCM_RELAYS, cada um com o app_id que
 	// atende e o token de PUSH_FCM_RELAY_TOKENS.
 	FCMRelays []RelayConfig
 
-	// retired lista as variáveis antigas definidas (PUSH_PROVIDERS,
-	// FCM_RELAY_*), que Validate recusa em vez de ignorar.
+	// LegacyProviders são os nomes de PUSH_PROVIDERS, a configuração
+	// anterior; o papo-push avisa no log que ela está obsoleta.
+	LegacyProviders []string
+
+	// retired lista as variáveis de relay antigas definidas (FCM_RELAY_*,
+	// PUSH_PROVIDER_<NOME>_RELAY_*), que Validate recusa em vez de ignorar.
 	retired []string
 	// relaysErr é o erro de leitura de PUSH_FCM_RELAYS/PUSH_FCM_RELAY_TOKENS.
 	relaysErr error
@@ -105,9 +110,15 @@ func Load() *Config {
 	return cfg
 }
 
-// retiredVars são as variáveis de push que não valem mais: o app de cada
-// credencial vem do próprio arquivo ou da lista de relays, e não de um nome.
-var retiredVars = []string{"PUSH_PROVIDERS", "FCM_RELAY_URL", "FCM_RELAY_TOKEN"}
+// retiredVars são as variáveis do relay de um app só: elas não dizem de que
+// projeto é o relay, então o papo-push recusa iniciar com elas.
+var retiredVars = []string{"FCM_RELAY_URL", "FCM_RELAY_TOKEN"}
+
+// legacyProviderPrefix devolve o prefixo das variáveis de um provider de
+// PUSH_PROVIDERS: PUSH_PROVIDER_<NOME>_ (nome em maiúsculas, "-" vira "_").
+func legacyProviderPrefix(name string) string {
+	return "PUSH_PROVIDER_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_"
+}
 
 // loadApps lê as credenciais e os relays do ambiente. Itens vazios são
 // ignorados; a validação fica em Validate.
@@ -117,11 +128,35 @@ func (c *Config) loadApps(lookup func(string) (string, bool)) {
 		return strings.TrimSpace(v)
 	}
 	c.FCMCredentials = splitList(get("PUSH_FCM_CREDENTIALS"))
-	if legacy := get("GOOGLE_APPLICATION_CREDENTIALS"); legacy != "" {
-		c.FCMCredentials = append(c.FCMCredentials, legacy)
-	}
 	c.FCMRelays, c.relaysErr = parseRelays(get("PUSH_FCM_RELAYS"), get("PUSH_FCM_RELAY_TOKENS"))
 	c.retired = nil
+
+	// PUSH_PROVIDERS é a configuração anterior, que dava um nome a cada
+	// credencial. Sem PUSH_FCM_CREDENTIALS, os arquivos de
+	// PUSH_PROVIDER_<NOME>_CREDENTIALS valem como a lista de credenciais (o nome
+	// não importa mais: o app de cada um vem do próprio arquivo), para que um
+	// servidor atualizado sem mexer no .env continue entregando. Um relay nesse
+	// formato não diz de que projeto é e é recusado.
+	c.LegacyProviders = splitList(get("PUSH_PROVIDERS"))
+	for _, name := range c.LegacyProviders {
+		prefix := legacyProviderPrefix(name)
+		if cred := get(prefix + "CREDENTIALS"); cred != "" && len(splitList(get("PUSH_FCM_CREDENTIALS"))) == 0 {
+			c.FCMCredentials = append(c.FCMCredentials, cred)
+		}
+		if get(prefix+"RELAY_URL") != "" || get(prefix+"RELAY_TOKEN") != "" {
+			c.retired = append(c.retired, prefix+"RELAY_URL")
+		}
+	}
+
+	// GOOGLE_APPLICATION_CREDENTIALS é a variável do servidor de um app só e
+	// vale apenas sem nenhuma outra credencial nem relay: os .env criados pelo
+	// exemplo antigo a trazem com o valor de exemplo ("credenciais"), e somá-la
+	// à lista impedia o papo-push de iniciar.
+	if len(c.FCMCredentials) == 0 && len(c.FCMRelays) == 0 && c.relaysErr == nil {
+		if legacy := get("GOOGLE_APPLICATION_CREDENTIALS"); legacy != "" {
+			c.FCMCredentials = []string{legacy}
+		}
+	}
 	for _, key := range retiredVars {
 		if get(key) != "" {
 			c.retired = append(c.retired, key)

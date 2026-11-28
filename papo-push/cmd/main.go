@@ -29,6 +29,10 @@ func main() {
 		slog.Error("falha ao carregar a configuração do papo-push", "err", err)
 		os.Exit(1)
 	}
+	if len(cfg.LegacyProviders) > 0 {
+		slog.Warn("PUSH_PROVIDERS está obsoleta: liste os arquivos de service account em PUSH_FCM_CREDENTIALS",
+			"providers", cfg.LegacyProviders)
+	}
 
 	// Conexão com o PostgreSQL (mesmo banco do backend).
 	db, err := store.New(cfg)
