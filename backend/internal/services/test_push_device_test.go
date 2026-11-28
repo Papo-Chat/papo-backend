@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -36,6 +37,19 @@ func TestRegisterPushDeviceValidatesAppID(t *testing.T) {
 		if !errors.Is(err, ErrPushAppIDInvalid) {
 			t.Fatalf("app_id %q: erro %v, esperado ErrPushAppIDInvalid", appID, err)
 		}
+	}
+}
+
+// TestRegisterPushDeviceAppsReadFailure garante que uma falha ao ler os apps
+// aceitos vira erro e não registra nada (não é tratada como app recusado).
+func TestRegisterPushDeviceAppsReadFailure(t *testing.T) {
+	t.Setenv("USE_FCM_RELAY", "true")
+	setPushApps(t, [2]string{"fcm", "papo-a"})
+	ctx, cancel := context.WithCancel(testCtx())
+	cancel()
+	_, err := RegisterPushDevice(ctx, testActorID(), "tok-"+randHex(6), "android", "fcm", "papo-a", "Pixel")
+	if err == nil || errors.Is(err, ErrPushAppUnsupported) {
+		t.Fatalf("erro = %v, esperado falha da consulta", err)
 	}
 }
 
