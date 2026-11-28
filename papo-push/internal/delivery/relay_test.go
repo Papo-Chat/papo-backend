@@ -8,8 +8,6 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"papo/push/internal/config"
 )
 
 // writeJSON escreve v como JSON no response writer (usada nos testes).
@@ -27,9 +25,16 @@ func testMsg() Message {
 	}
 }
 
+// relayTestConfig é o endereço, o token e o tempo limite de um relay de teste.
+type relayTestConfig struct {
+	url     string
+	token   string
+	timeout time.Duration
+}
+
 // newTestRelay cria o RelayDelivery para os testes.
-func newTestRelay(t *testing.T, cfg *config.Config) Delivery {
-	d, err := NewRelay(cfg.FCMRelayURL, cfg.FCMRelayToken, cfg.PushRequestTimeout)
+func newTestRelay(t *testing.T, cfg relayTestConfig) Delivery {
+	d, err := NewRelay(cfg.url, cfg.token, cfg.timeout)
 	t.Helper()
 	if err != nil {
 		t.Fatalf("falha em NewRelay: %v", err)
@@ -51,7 +56,7 @@ func TestRelayAllSent(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}, {Token: "tok-2", Platform: "ios"}})
@@ -77,7 +82,7 @@ func TestRelayInvalidToken(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}, {Token: "tok-2", Platform: "ios"}})
@@ -101,7 +106,7 @@ func TestRelayRetryableError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}})
@@ -124,7 +129,7 @@ func TestRelayPermanentError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}})
@@ -144,7 +149,7 @@ func TestRelayNonOKStatus(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}})
@@ -167,7 +172,7 @@ func TestRelayAuthHeader(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "secret-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "secret-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	if _, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}}); err != nil {
@@ -186,7 +191,7 @@ func TestRelayTimeout(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 500 * time.Millisecond}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 500 * time.Millisecond}
 	d := newTestRelay(t, cfg)
 
 	deadline := time.Now().Add(3 * time.Second)
@@ -214,7 +219,7 @@ func TestRelayMissingTokenInResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}, {Token: "tok-2", Platform: "ios"}})
@@ -239,7 +244,7 @@ func TestRelayRequestShape(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	msg := testMsg()
@@ -272,7 +277,7 @@ func TestRelayRequestBodyContent(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	if _, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-1", Platform: "android"}}); err != nil {
@@ -301,7 +306,7 @@ func TestRelayDecodesResultCorrectly(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cfg := &config.Config{FCMRelayURL: server.URL, FCMRelayToken: "test-token", PushRequestTimeout: 5 * time.Second}
+	cfg := relayTestConfig{url: server.URL, token: "test-token", timeout: 5 * time.Second}
 	d := newTestRelay(t, cfg)
 
 	res, err := d.Send(ctx, testMsg(), []Target{{Token: "tok-a", Platform: "android"}, {Token: "tok-b", Platform: "ios"}})
@@ -313,15 +318,6 @@ func TestRelayDecodesResultCorrectly(t *testing.T) {
 	}
 	if len(res.results) != 2 {
 		t.Fatalf("esperava 2 results, obtive %d", len(res.results))
-	}
-}
-
-// TestRelayConfigValidateRelayToken verifica que a validação do config exige
-// FCM_RELAY_TOKEN quando FCM_RELAY_URL está definido.
-func TestRelayConfigValidate(t *testing.T) {
-	cfg := &config.Config{FCMRelayURL: "https://relay.example.com", FCMRelayToken: "", DatabaseURL: "postgres://localhost/papo"}
-	if err := cfg.Validate(); err == nil {
-		t.Fatalf("esperava erro por FCM_RELAY_TOKEN ausente, obtive nenhum")
 	}
 }
 

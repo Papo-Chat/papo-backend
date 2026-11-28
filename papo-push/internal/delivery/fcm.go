@@ -10,8 +10,8 @@ import (
 )
 
 // FCMDelivery envia push diretamente ao FCM via Admin SDK (firebase.google.com/go/v4).
-// Usada quando o provider não tem relay; exige o arquivo de credenciais do
-// service account (GOOGLE_APPLICATION_CREDENTIALS ou PUSH_PROVIDER_<NOME>_CREDENTIALS).
+// Usada quando o app não tem relay; exige o arquivo de credenciais do
+// service account do projeto (um arquivo de PUSH_FCM_CREDENTIALS).
 type FCMDelivery struct {
 	client *messaging.Client
 }

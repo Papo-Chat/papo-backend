@@ -99,22 +99,19 @@ func (f *fakeDelivery) sent() []string {
 	return all
 }
 
-func device(token, provider string) store.PushDevice {
-	return store.PushDevice{Token: token, Platform: "android", Provider: provider, Enabled: true}
+// device é um dispositivo FCM ativo do app appID.
+func device(token, appID string) store.PushDevice {
+	return store.PushDevice{Token: token, Platform: "android", Provider: "fcm", AppID: appID, Enabled: true}
 }
 
-func newTestWorker(providers []config.ProviderConfig, s *fakeStore, d map[string]delivery.Delivery) *Worker {
-	cfg := &config.Config{PushMaxAttempts: 8, PushPreview: "full", Providers: providers}
-	return New(cfg, s, d)
-}
-
-// configured devolve a configuração de PUSH_PROVIDERS com os nomes dados.
-func configured(names ...string) []config.ProviderConfig {
-	out := make([]config.ProviderConfig, 0, len(names))
-	for _, n := range names {
-		out = append(out, config.ProviderConfig{Name: n, Credentials: "/x.json"})
+// newTestWorker cria um worker com uma entrega FCM por app_id.
+func newTestWorker(s *fakeStore, byAppID map[string]delivery.Delivery) *Worker {
+	cfg := &config.Config{PushMaxAttempts: 8, PushPreview: "full"}
+	d := make(map[config.App]delivery.Delivery, len(byAppID))
+	for appID, del := range byAppID {
+		d[config.App{Provider: config.FCMProvider, AppID: appID}] = del
 	}
-	return out
+	return New(cfg, s, d)
 }
 
 func job(delivered ...string) store.PushJob {
@@ -127,13 +124,13 @@ func sorted(in []string) []string {
 	return out
 }
 
-// TestProcessJobRoutesByProvider: cada provider recebe só os seus dispositivos.
-func TestProcessJobRoutesByProvider(t *testing.T) {
+// TestProcessJobRoutesByApp: a entrega de cada app recebe só os seus dispositivos.
+func TestProcessJobRoutesByApp(t *testing.T) {
 	s := &fakeStore{devices: []store.PushDevice{
-		device("a1", "fcm"), device("b1", "meu-fork"), device("a2", "fcm"),
+		device("a1", "papo-oficial"), device("b1", "papo-fork"), device("a2", "papo-oficial"),
 	}}
 	fcm, fork := &fakeDelivery{}, &fakeDelivery{}
-	w := newTestWorker(configured("fcm", "meu-fork"), s, map[string]delivery.Delivery{"fcm": fcm, "meu-fork": fork})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm, "papo-fork": fork})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
@@ -142,7 +139,7 @@ func TestProcessJobRoutesByProvider(t *testing.T) {
 		t.Errorf("fcm recebeu %v, esperado [a1 a2]", got)
 	}
 	if got := fork.sent(); !reflect.DeepEqual(got, []string{"b1"}) {
-		t.Errorf("meu-fork recebeu %v, esperado [b1]", got)
+		t.Errorf("papo-fork recebeu %v, esperado [b1]", got)
 	}
 	if !reflect.DeepEqual(s.completed, []string{"job1"}) || len(s.resched) != 0 {
 		t.Errorf("job deveria ser concluído: completed=%v resched=%v", s.completed, s.resched)
@@ -152,12 +149,12 @@ func TestProcessJobRoutesByProvider(t *testing.T) {
 	}
 }
 
-// TestProcessJobSkipsUnknownProvider: provider não configurado é ignorado,
+// TestProcessJobSkipsUnknownApp: app sem credencial é ignorado,
 // sem falha nem retry.
-func TestProcessJobSkipsUnknownProvider(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm"), device("x1", "outro")}}
+func TestProcessJobSkipsUnknownApp(t *testing.T) {
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial"), device("x1", "outro-app")}}
 	fcm := &fakeDelivery{}
-	w := newTestWorker(configured("fcm"), s, map[string]delivery.Delivery{"fcm": fcm})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
@@ -170,12 +167,12 @@ func TestProcessJobSkipsUnknownProvider(t *testing.T) {
 	}
 }
 
-// TestProcessJobOnlyUnknownProviders: sem nenhum dispositivo entregável o job
+// TestProcessJobOnlyUnknownApps: sem nenhum dispositivo entregável o job
 // é concluído sem enviar nada.
-func TestProcessJobOnlyUnknownProviders(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("x1", "outro")}}
+func TestProcessJobOnlyUnknownApps(t *testing.T) {
+	s := &fakeStore{devices: []store.PushDevice{device("x1", "outro-app")}}
 	fcm := &fakeDelivery{}
-	w := newTestWorker(configured("fcm"), s, map[string]delivery.Delivery{"fcm": fcm})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
@@ -188,31 +185,33 @@ func TestProcessJobOnlyUnknownProviders(t *testing.T) {
 	}
 }
 
-// TestProcessJobLegacySendsEverythingToSingleDeliverer: sem PUSH_PROVIDERS o
-// provider registrado é irrelevante.
-func TestProcessJobLegacySendsEverythingToSingleDeliverer(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm"), device("b1", "meu-fork"), device("c1", "")}}
-	single := &fakeDelivery{}
-	w := newTestWorker(nil, s, map[string]delivery.Delivery{config.LegacyProviderName: single})
+// TestProcessJobMatchesProviderAndAppID: o app é o par provider + app_id; o
+// mesmo app_id em outro provider, ou sem app_id, não vai pela entrega do FCM.
+func TestProcessJobMatchesProviderAndAppID(t *testing.T) {
+	otherProvider := device("b1", "papo-oficial")
+	otherProvider.Provider = "apns"
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial"), otherProvider, device("c1", "")}}
+	fcm := &fakeDelivery{}
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
 	}
-	if len(single.calls) != 1 || !reflect.DeepEqual(single.calls[0], []string{"a1", "b1", "c1"}) {
-		t.Errorf("provider único recebeu %v, esperado uma chamada com [a1 b1 c1]", single.calls)
+	if len(fcm.calls) != 1 || !reflect.DeepEqual(fcm.calls[0], []string{"a1"}) {
+		t.Errorf("fcm recebeu %v, esperado uma chamada com [a1]", fcm.calls)
 	}
-	if len(s.completed) != 1 {
-		t.Errorf("esperava job concluído: completed=%v", s.completed)
+	if len(s.completed) != 1 || len(s.resched) != 0 {
+		t.Errorf("esperava job concluído: completed=%v resched=%v", s.completed, s.resched)
 	}
 }
 
 // TestProcessJobRetryableInOneGroup: falha retryable em um grupo mantém o job
 // em retry; o grupo entregue é registrado e não é reenviado.
 func TestProcessJobRetryableInOneGroup(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm"), device("b1", "meu-fork")}}
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial"), device("b1", "papo-fork")}}
 	fcm := &fakeDelivery{}
 	fork := &fakeDelivery{status: map[string]delivery.Status{"b1": delivery.StatusRetryableError}}
-	w := newTestWorker(configured("fcm", "meu-fork"), s, map[string]delivery.Delivery{"fcm": fcm, "meu-fork": fork})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm, "papo-fork": fork})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
@@ -235,26 +234,26 @@ func TestProcessJobRetryableInOneGroup(t *testing.T) {
 		t.Errorf("fcm não deveria receber de novo: %v", fcm.calls)
 	}
 	if !reflect.DeepEqual(fork.sent(), []string{"b1"}) {
-		t.Errorf("meu-fork recebeu %v, esperado [b1]", fork.sent())
+		t.Errorf("papo-fork recebeu %v, esperado [b1]", fork.sent())
 	}
 	if len(s.completed) != 1 || len(s.resched) != 0 {
 		t.Errorf("retry deveria concluir: completed=%v resched=%v", s.completed, s.resched)
 	}
 }
 
-// TestProcessJobErrorInOneGroupDoesNotStopOthers: erro de envio em um provider
+// TestProcessJobErrorInOneGroupDoesNotStopOthers: erro de envio em um app
 // não impede o outro, e o job é reagendado.
 func TestProcessJobErrorInOneGroupDoesNotStopOthers(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm"), device("b1", "meu-fork")}}
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial"), device("b1", "papo-fork")}}
 	fcm := &fakeDelivery{err: errors.New("relay fora do ar")}
 	fork := &fakeDelivery{}
-	w := newTestWorker(configured("fcm", "meu-fork"), s, map[string]delivery.Delivery{"fcm": fcm, "meu-fork": fork})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm, "papo-fork": fork})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
 	}
 	if !reflect.DeepEqual(fork.sent(), []string{"b1"}) {
-		t.Errorf("meu-fork deveria receber b1: %v", fork.sent())
+		t.Errorf("papo-fork deveria receber b1: %v", fork.sent())
 	}
 	if len(s.resched) != 1 || len(s.completed) != 0 {
 		t.Errorf("esperava reagendar: completed=%v resched=%v", s.completed, s.resched)
@@ -267,10 +266,10 @@ func TestProcessJobErrorInOneGroupDoesNotStopOthers(t *testing.T) {
 // TestProcessJobInvalidTokenPerGroup: tokens inválidos de cada grupo são
 // desativados e não causam retry.
 func TestProcessJobInvalidTokenPerGroup(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm"), device("b1", "meu-fork")}}
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial"), device("b1", "papo-fork")}}
 	fcm := &fakeDelivery{status: map[string]delivery.Status{"a1": delivery.StatusInvalidToken}}
 	fork := &fakeDelivery{status: map[string]delivery.Status{"b1": delivery.StatusInvalidToken}}
-	w := newTestWorker(configured("fcm", "meu-fork"), s, map[string]delivery.Delivery{"fcm": fcm, "meu-fork": fork})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm, "papo-fork": fork})
 
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
@@ -287,7 +286,7 @@ func TestProcessJobInvalidTokenPerGroup(t *testing.T) {
 // antecipados que já existiam.
 func TestProcessJobNoDevices(t *testing.T) {
 	s := &fakeStore{}
-	w := newTestWorker(nil, s, map[string]delivery.Delivery{config.LegacyProviderName: &fakeDelivery{}})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": &fakeDelivery{}})
 	if err := w.processJob(context.Background(), job()); err != nil {
 		t.Fatalf("processJob: %v", err)
 	}
@@ -297,9 +296,9 @@ func TestProcessJobNoDevices(t *testing.T) {
 }
 
 func TestProcessJobAllDelivered(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm")}}
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial")}}
 	fcm := &fakeDelivery{}
-	w := newTestWorker(configured("fcm"), s, map[string]delivery.Delivery{"fcm": fcm})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm})
 	if err := w.processJob(context.Background(), job("a1")); err != nil {
 		t.Fatalf("processJob: %v", err)
 	}
@@ -311,9 +310,9 @@ func TestProcessJobAllDelivered(t *testing.T) {
 // TestProcessJobInvalidPayload: payload ilegível não envia e segue o caminho
 // de retry/descarte.
 func TestProcessJobInvalidPayload(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm")}}
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial")}}
 	fcm := &fakeDelivery{}
-	w := newTestWorker(configured("fcm"), s, map[string]delivery.Delivery{"fcm": fcm})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm})
 	bad := job()
 	bad.Payload = "{"
 	if err := w.processJob(context.Background(), bad); err != nil {
@@ -327,9 +326,9 @@ func TestProcessJobInvalidPayload(t *testing.T) {
 // TestProcessJobMaxAttemptsDiscards: no limite de tentativas o job é
 // descartado mesmo com falha retryable.
 func TestProcessJobMaxAttemptsDiscards(t *testing.T) {
-	s := &fakeStore{devices: []store.PushDevice{device("a1", "fcm")}}
+	s := &fakeStore{devices: []store.PushDevice{device("a1", "papo-oficial")}}
 	fcm := &fakeDelivery{status: map[string]delivery.Status{"a1": delivery.StatusRetryableError}}
-	w := newTestWorker(configured("fcm"), s, map[string]delivery.Delivery{"fcm": fcm})
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo-oficial": fcm})
 	last := job()
 	last.Attempts = 7
 	if err := w.processJob(context.Background(), last); err != nil {

@@ -88,12 +88,14 @@ func waitForPushJobs(t *testing.T, userID string, want int) []storage.PushJob {
 // TestRegisterPushDeviceHandler registra um dispositivo de push via
 // PUT /users/me/push-device e verifica o 204 e a persistência.
 func TestRegisterPushDeviceHandler(t *testing.T) {
+	enablePushApp(t)
 	e := newApp()
 	userID, token := registerAndLogin(t, e)
 
 	payload, _ := json.Marshal(map[string]string{
 		"token":       "fcm-token-abc",
 		"platform":    "android",
+		"app_id":      "papo-teste",
 		"device_name": "Pixel",
 		"provider":    "fcm",
 	})
@@ -110,6 +112,9 @@ func TestRegisterPushDeviceHandler(t *testing.T) {
 	found := false
 	for _, d := range devices {
 		if d.Token == "fcm-token-abc" {
+			if d.Provider != "fcm" || d.AppID != "papo-teste" {
+				t.Fatalf("esperava fcm/papo-teste, obtive %s/%s", d.Provider, d.AppID)
+			}
 			found = true
 			break
 		}
@@ -122,12 +127,14 @@ func TestRegisterPushDeviceHandler(t *testing.T) {
 // TestRegisterPushDeviceHandlerUpsert verifica que o registro é idempotente
 // (upsert): o mesmo token não cria duplicata e atualiza os metadados.
 func TestRegisterPushDeviceHandlerUpsert(t *testing.T) {
+	enablePushApp(t)
 	e := newApp()
 	userID, token := registerAndLogin(t, e)
 
 	payload, _ := json.Marshal(map[string]string{
 		"token":       "fcm-token-upsert",
 		"platform":    "android",
+		"app_id":      "papo-teste",
 		"device_name": "Pixel",
 	})
 	rec := do(t, e, http.MethodPut, "/users/me/push-device", payload, authCookie(token))
@@ -138,6 +145,7 @@ func TestRegisterPushDeviceHandlerUpsert(t *testing.T) {
 	payload, _ = json.Marshal(map[string]string{
 		"token":       "fcm-token-upsert",
 		"platform":    "android",
+		"app_id":      "papo-teste",
 		"device_name": "Pixel 2",
 	})
 	rec = do(t, e, http.MethodPut, "/users/me/push-device", payload, authCookie(token))
@@ -180,6 +188,7 @@ func TestRegisterPushDeviceHandlerMissingToken(t *testing.T) {
 
 	payload, _ := json.Marshal(map[string]string{
 		"platform": "android",
+		"app_id":   "papo-teste",
 	})
 	rec := do(t, e, http.MethodPut, "/users/me/push-device", payload, authCookie(token))
 	if rec.Code != http.StatusBadRequest {
@@ -193,6 +202,7 @@ func TestRegisterPushDeviceHandlerUnauthenticated(t *testing.T) {
 	payload, _ := json.Marshal(map[string]string{
 		"token":    "fcm-token-unauth",
 		"platform": "android",
+		"app_id":   "papo-teste",
 	})
 	rec := do(t, e, http.MethodPut, "/users/me/push-device", payload, nil)
 	if rec.Code != http.StatusUnauthorized {
@@ -203,12 +213,14 @@ func TestRegisterPushDeviceHandlerUnauthenticated(t *testing.T) {
 // TestRemovePushDeviceHandler remove um dispositivo de push via
 // DELETE /users/me/push-device e verifica o 204 e a remoção.
 func TestRemovePushDeviceHandler(t *testing.T) {
+	enablePushApp(t)
 	e := newApp()
 	userID, token := registerAndLogin(t, e)
 
 	registerBody, _ := json.Marshal(map[string]string{
 		"token":    "fcm-token-remove",
 		"platform": "android",
+		"app_id":   "papo-teste",
 	})
 	rec := do(t, e, http.MethodPut, "/users/me/push-device", registerBody, authCookie(token))
 	if rec.Code != http.StatusNoContent {
@@ -262,7 +274,7 @@ func TestRemovePushDeviceHandlerUnauthenticated(t *testing.T) {
 // um job de push é gravado na outbox para o usuário mencionado (integração
 // backend → push_outbox).
 func TestPushJobCreatedOnMention(t *testing.T) {
-	t.Setenv("USE_FCM_RELAY", "true")
+	enablePushApp(t)
 	e := newApp()
 	ownerID, ownerToken := registerAndLogin(t, e)
 	createServerFor(t, ownerID)
@@ -273,6 +285,7 @@ func TestPushJobCreatedOnMention(t *testing.T) {
 	registerBody, _ := json.Marshal(map[string]string{
 		"token":    "fcm-push-job-test",
 		"platform": "android",
+		"app_id":   "papo-teste",
 	})
 	rec := do(t, e, http.MethodPut, "/users/me/push-device", registerBody, authCookie(otherToken))
 	if rec.Code != http.StatusNoContent {
@@ -314,7 +327,7 @@ func TestPushJobCreatedOnMention(t *testing.T) {
 // trigger (sem row de notificação) também grava um job de push com
 // notification_id NULL (id efêmero no payload).
 func TestPushJobCreatedOnEphemeralAllSetting(t *testing.T) {
-	t.Setenv("USE_FCM_RELAY", "true")
+	enablePushApp(t)
 	e := newApp()
 	ownerID, ownerToken := registerAndLogin(t, e)
 	createServerFor(t, ownerID)
@@ -325,6 +338,7 @@ func TestPushJobCreatedOnEphemeralAllSetting(t *testing.T) {
 	registerBody, _ := json.Marshal(map[string]string{
 		"token":    "fcm-ephemeral-test",
 		"platform": "android",
+		"app_id":   "papo-teste",
 	})
 	rec := do(t, e, http.MethodPut, "/users/me/push-device", registerBody, authCookie(otherToken))
 	if rec.Code != http.StatusNoContent {

@@ -233,8 +233,8 @@ func createTestUser(t *testing.T) string {
 func createTestDevice(t *testing.T, userID, token string) {
 	ctx := context.Background()
 	query := `
-		INSERT INTO push_devices (user_id, token, platform, provider, enabled)
-		VALUES ($1, $2, 'android', 'fcm', TRUE)
+		INSERT INTO push_devices (user_id, token, platform, provider, app_id, enabled)
+		VALUES ($1, $2, 'android', 'fcm', 'app-teste', TRUE)
 	`
 	if _, err := testStore.db.ExecContext(ctx, query, userID, token); err != nil {
 		t.Fatalf("falha ao criar dispositivo: %v", err)
@@ -389,6 +389,55 @@ func TestListEnabledPushDevices(t *testing.T) {
 	if devices[0].Token != "tok-1" {
 		t.Fatalf("esperava tok-1, obtive %s", devices[0].Token)
 	}
+	if devices[0].Provider != "fcm" || devices[0].AppID != "app-teste" {
+		t.Fatalf("esperava fcm/app-teste, obtive %s/%s", devices[0].Provider, devices[0].AppID)
+	}
+}
+
+// TestReplacePushApps verifica que a lista de push_apps é trocada inteira:
+// os apps de antes que não estão na nova lista somem.
+func TestReplacePushApps(t *testing.T) {
+	ctx := context.Background()
+	first := []config.App{{Provider: "fcm", AppID: "app-a"}, {Provider: "fcm", AppID: "app-b"}}
+	if err := testStore.ReplacePushApps(ctx, first); err != nil {
+		t.Fatalf("falha em ReplacePushApps: %v", err)
+	}
+	if got := queryPushApps(t); strings.Join(got, ",") != "fcm/app-a,fcm/app-b" {
+		t.Fatalf("push_apps = %v, esperado fcm/app-a e fcm/app-b", got)
+	}
+
+	if err := testStore.ReplacePushApps(ctx, []config.App{{Provider: "fcm", AppID: "app-c"}}); err != nil {
+		t.Fatalf("falha em ReplacePushApps: %v", err)
+	}
+	if got := queryPushApps(t); strings.Join(got, ",") != "fcm/app-c" {
+		t.Fatalf("push_apps = %v, esperado só fcm/app-c", got)
+	}
+
+	if err := testStore.ReplacePushApps(ctx, nil); err != nil {
+		t.Fatalf("falha em ReplacePushApps: %v", err)
+	}
+	if got := queryPushApps(t); len(got) != 0 {
+		t.Fatalf("push_apps = %v, esperado vazio", got)
+	}
+}
+
+// queryPushApps lê push_apps como "provider/app_id", em ordem.
+func queryPushApps(t *testing.T) []string {
+	rows, err := testStore.db.QueryContext(context.Background(),
+		"SELECT provider || '/' || app_id FROM push_apps ORDER BY provider, app_id")
+	if err != nil {
+		t.Fatalf("falha ao ler push_apps: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var app string
+		if err := rows.Scan(&app); err != nil {
+			t.Fatalf("falha ao ler push_apps: %v", err)
+		}
+		out = append(out, app)
+	}
+	return out
 }
 
 // TestDisablePushDeviceByToken verifica que o token é desativado.

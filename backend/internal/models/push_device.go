@@ -10,6 +10,7 @@ type PushDevice struct {
 	Token      string    `json:"token"`
 	Platform   string    `json:"platform"`
 	Provider   string    `json:"provider"`
+	AppID      string    `json:"app_id"`
 	DeviceName *string   `json:"device_name"`
 	Enabled    bool      `json:"enabled"`
 	CreatedAt  time.Time `json:"created_at"`

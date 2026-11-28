@@ -7,9 +7,9 @@ import (
 	"papo/internal/models"
 )
 
-const pushDeviceColumns = "id, user_id, token, platform, provider, device_name, enabled, created_at, updated_at, last_seen_at"
+const pushDeviceColumns = "id, user_id, token, platform, provider, app_id, device_name, enabled, created_at, updated_at, last_seen_at"
 
-const pushDeviceColumnsNoID = "user_id, token, platform, provider, device_name, enabled, created_at, updated_at, last_seen_at"
+const pushDeviceColumnsNoID = "user_id, token, platform, provider, app_id, device_name, enabled, created_at, updated_at, last_seen_at"
 
 func scanPushDevice(row rowScanner) (models.PushDevice, error) {
 	var device models.PushDevice
@@ -19,6 +19,7 @@ func scanPushDevice(row rowScanner) (models.PushDevice, error) {
 		&device.Token,
 		&device.Platform,
 		&device.Provider,
+		&device.AppID,
 		&device.DeviceName,
 		&device.Enabled,
 		&device.CreatedAt,
@@ -36,20 +37,21 @@ func scanPushDevice(row rowScanner) (models.PushDevice, error) {
 // registro anterior quando o mesmo token já existe (o token é a chave de
 // identidade do dispositivo; user_id nunca vem do cliente, é o usuário
 // autenticado). updated_at e last_seen_at ficam com o tempo do banco.
-func UpsertPushDevice(ctx context.Context, userID, token, platform, provider, deviceName string) (models.PushDevice, error) {
+func UpsertPushDevice(ctx context.Context, userID, token, platform, provider, appID, deviceName string) (models.PushDevice, error) {
 	row := GetDB().QueryRowContext(ctx,
-		`INSERT INTO push_devices (user_id, token, platform, provider, device_name)
-		 VALUES ($1, $2, $3, $4, $5)
+		`INSERT INTO push_devices (user_id, token, platform, provider, app_id, device_name)
+		 VALUES ($1, $2, $3, $4, $5, $6)
 		 ON CONFLICT (token) DO UPDATE
 		 SET user_id = EXCLUDED.user_id,
 				platform = EXCLUDED.platform,
 				provider = EXCLUDED.provider,
+				app_id = EXCLUDED.app_id,
 				device_name = EXCLUDED.device_name,
 				enabled = TRUE,
 				updated_at = NOW(),
 				last_seen_at = NOW()
 		 RETURNING `+pushDeviceColumns,
-		userID, token, platform, provider, deviceName,
+		userID, token, platform, provider, appID, deviceName,
 	)
 
 	device, err := scanPushDevice(row)
@@ -58,6 +60,30 @@ func UpsertPushDevice(ctx context.Context, userID, token, platform, provider, de
 	}
 
 	return device, nil
+}
+
+// ListPushApps lista os apps a que o papo-push entrega, como
+// "provider/app_id", em ordem. A lista é gravada pelo papo-push ao iniciar.
+func ListPushApps(ctx context.Context) ([]string, error) {
+	rows, err := GetDB().QueryContext(ctx,
+		`SELECT provider, app_id FROM push_apps ORDER BY provider, app_id`)
+	if err != nil {
+		return nil, fmt.Errorf("falha ao listar os apps de push: %w", err)
+	}
+	defer rows.Close()
+
+	apps := make([]string, 0)
+	for rows.Next() {
+		var provider, appID string
+		if err := rows.Scan(&provider, &appID); err != nil {
+			return nil, fmt.Errorf("falha ao ler app de push: %w", err)
+		}
+		apps = append(apps, provider+"/"+appID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("falha ao listar os apps de push: %w", err)
+	}
+	return apps, nil
 }
 
 // DeletePushDevice remove o dispositivo do usuário por token. Retorna o
@@ -97,6 +123,7 @@ func ListEnabledPushDevices(ctx context.Context, userID string) ([]models.PushDe
 			&device.Token,
 			&device.Platform,
 			&device.Provider,
+			&device.AppID,
 			&device.DeviceName,
 			&device.Enabled,
 			&device.CreatedAt,

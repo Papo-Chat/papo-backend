@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-// RelayDelivery envia push via o relay remoto (POST {FCM_RELAY_URL}/v1/push).
-// O worker autentica com FCM_RELAY_TOKEN (Bearer). O relay é o único responsável
+// RelayDelivery envia push via o relay remoto de um app (POST {url}/v1/push).
+// O worker autentica com o token do relay (Bearer). O relay é o único responsável
 // por falar com o FCM; não conhece usuários nem o PostgreSQL.
 type RelayDelivery struct {
 	url    string
