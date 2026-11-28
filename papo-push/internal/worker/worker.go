@@ -1,7 +1,7 @@
 // Package worker consome a push_outbox: reserva jobs vencidos, resolve os
 // dispositivos do usuário, delega a entrega (FCM direto ou relay) e finaliza os
-// jobs (sucesso: DELETE; retry: UPDATE com backoff; limite: descarta). Com
-// PUSH_PROVIDERS, cada dispositivo é entregue pelo provider em que foi
+// jobs (sucesso: DELETE; retry: UPDATE com backoff; limite: descarta). Cada
+// dispositivo é entregue pela credencial do app (provider + app_id) com que foi
 // registrado.
 package worker
 
@@ -36,14 +36,12 @@ type jobStore interface {
 type Worker struct {
 	cfg   *config.Config
 	store jobStore
-	// deliverers mapeia o nome do provider à sua entrega. No modo legado
-	// (cfg.LegacyProviders) tem só config.LegacyProviderName e recebe todos os
-	// dispositivos.
-	deliverers map[string]delivery.Delivery
+	// deliverers mapeia cada app configurado (provider + app_id) à sua entrega.
+	deliverers map[config.App]delivery.Delivery
 }
 
 // New cria um Worker.
-func New(cfg *config.Config, s jobStore, deliverers map[string]delivery.Delivery) *Worker {
+func New(cfg *config.Config, s jobStore, deliverers map[config.App]delivery.Delivery) *Worker {
 	return &Worker{
 		cfg:        cfg,
 		store:      s,
@@ -123,12 +121,12 @@ func (w *Worker) processJob(ctx context.Context, job store.PushJob) error {
 		delivered[token] = struct{}{}
 	}
 
-	// Agrupa os alvos por provider. Dispositivos sem provider configurado são
+	// Agrupa os alvos por app. Dispositivos de um app sem credencial são
 	// ignorados (não é falha nem motivo de retry): o servidor não consegue
 	// enviar a eles.
 	groups, skipped := w.groupTargets(devices, delivered)
 	if skipped > 0 {
-		slog.Info("dispositivos ignorados: provider de push não configurado", "job", job.ID, "devices", skipped)
+		slog.Info("dispositivos ignorados: app de push não configurado", "job", job.ID, "devices", skipped)
 	}
 
 	// Todos os dispositivos já entregues ou ignorados: completo.
@@ -149,50 +147,46 @@ func (w *Worker) processJob(ctx context.Context, job store.PushJob) error {
 	return w.rescheduleOrDiscard(ctx, job, res, err)
 }
 
-// providerGroup são os alvos de um provider.
-type providerGroup struct {
-	provider string
-	targets  []delivery.Target
+// appGroup são os alvos de um app.
+type appGroup struct {
+	app     config.App
+	targets []delivery.Target
 }
 
-// groupTargets separa os dispositivos ainda não entregues por provider, na
-// ordem em que cada provider aparece. skipped conta os dispositivos sem
-// provider configurado. No modo legado todos vão ao provider único.
-func (w *Worker) groupTargets(devices []store.PushDevice, delivered map[string]struct{}) (groups []providerGroup, skipped int) {
-	index := make(map[string]int)
+// groupTargets separa os dispositivos ainda não entregues por app, na ordem em
+// que cada app aparece. skipped conta os dispositivos de apps sem credencial.
+func (w *Worker) groupTargets(devices []store.PushDevice, delivered map[string]struct{}) (groups []appGroup, skipped int) {
+	index := make(map[config.App]int)
 	for _, d := range devices {
 		if _, ok := delivered[d.Token]; ok {
 			continue
 		}
-		provider := d.Provider
-		if w.cfg.LegacyProviders() {
-			provider = config.LegacyProviderName
-		}
-		if _, ok := w.deliverers[provider]; !ok {
+		app := config.App{Provider: d.Provider, AppID: d.AppID}
+		if _, ok := w.deliverers[app]; !ok {
 			skipped++
 			continue
 		}
-		i, ok := index[provider]
+		i, ok := index[app]
 		if !ok {
 			i = len(groups)
-			index[provider] = i
-			groups = append(groups, providerGroup{provider: provider})
+			index[app] = i
+			groups = append(groups, appGroup{app: app})
 		}
 		groups[i].targets = append(groups[i].targets, delivery.Target{Token: d.Token, Platform: d.Platform})
 	}
 	return groups, skipped
 }
 
-// sendGroups envia cada grupo pelo seu provider e junta os resultados. Um
-// erro em um grupo não impede o envio dos demais; os erros são unidos.
-func (w *Worker) sendGroups(ctx context.Context, jobID string, message delivery.Message, groups []providerGroup) (delivery.Result, error) {
+// sendGroups envia cada grupo pela entrega do seu app e junta os resultados.
+// Um erro em um grupo não impede o envio dos demais; os erros são unidos.
+func (w *Worker) sendGroups(ctx context.Context, jobID string, message delivery.Message, groups []appGroup) (delivery.Result, error) {
 	results := make([]delivery.Result, 0, len(groups))
 	var errs []error
 	for _, g := range groups {
-		res, err := w.deliverers[g.provider].Send(ctx, message, g.targets)
+		res, err := w.deliverers[g.app].Send(ctx, message, g.targets)
 		if err != nil {
-			slog.Error("falha na entrega push", "job", jobID, "provider", g.provider, "err", err)
-			errs = append(errs, fmt.Errorf("provider %s: %w", g.provider, err))
+			slog.Error("falha na entrega push", "job", jobID, "app", g.app.String(), "err", err)
+			errs = append(errs, fmt.Errorf("app %s: %w", g.app, err))
 		}
 		results = append(results, res)
 	}

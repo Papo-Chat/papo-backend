@@ -28,6 +28,7 @@ func (s *Store) ListEnabledPushDevices(ctx context.Context, userID string) ([]Pu
 			&device.Token,
 			&device.Platform,
 			&device.Provider,
+			&device.AppID,
 			&device.DeviceName,
 			&device.Enabled,
 			&device.CreatedAt,

@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"papo/internal/middleware"
 	"papo/internal/services"
@@ -12,13 +13,15 @@ import (
 )
 
 // pushDeviceRequest é o corpo de PUT/DELETE /users/me/push-device.
-// `provider` é opcional e padrão "fcm"; com PUSH_PROVIDERS definido precisa ser
-// um dos provedores configurados no servidor (senão 400 push-provider-unsupported).
+// `provider` é opcional e padrão "fcm". `app_id` é o app que gerou o token (no
+// FCM, o ID do projeto Firebase), obrigatório no PUT: o servidor só aceita
+// apps com credencial no papo-push (senão 400 push-app-unsupported).
 type pushDeviceRequest struct {
 	Token      string `json:"token"`
 	Platform   string `json:"platform"`
 	DeviceName string `json:"device_name"`
 	Provider   string `json:"provider"`
+	AppID      string `json:"app_id"`
 }
 
 // RegisterPushDeviceHandler implementa PUT /users/me/push-device.
@@ -38,7 +41,9 @@ func RegisterPushDeviceHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
 	}
 
-	_, err := services.RegisterPushDevice(c.Request().Context(), userID, req.Token, req.Platform, req.Provider, req.DeviceName)
+	_, err := services.RegisterPushDevice(c.Request().Context(), userID,
+		req.Token, req.Platform, req.Provider, req.AppID, req.DeviceName)
+	var unsupported *services.PushAppUnsupportedError
 	switch {
 	case errors.Is(err, services.ErrPushTokenInvalid):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
@@ -49,10 +54,14 @@ func RegisterPushDeviceHandler(baseURL string, c echo.Context) error {
 	case errors.Is(err, services.ErrPushDeviceNameInvalid):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "campo 'device_name' excede o tamanho máximo")
-	case errors.Is(err, services.ErrPushProviderUnsupported):
+	case errors.Is(err, services.ErrPushAppIDInvalid):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
-			"push-provider-unsupported", "Provedor de push não suportado",
-			"provedor de push não suportado por este servidor")
+			"invalid-param", "Parâmetro inválido",
+			"campo 'app_id' é obrigatório (no FCM, o ID do projeto Firebase do app)")
+	case errors.As(err, &unsupported):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"push-app-unsupported", "App de push não suportado",
+			pushAppUnsupportedDetail(unsupported.Accepted))
 	case err != nil:
 		utils.Errorf("request_id=%s falha ao registrar o dispositivo de push do usuário %s: %v",
 			c.Request().Header.Get(echo.HeaderXRequestID), userID, err)
@@ -61,6 +70,15 @@ func RegisterPushDeviceHandler(baseURL string, c echo.Context) error {
 	}
 
 	return c.NoContent(http.StatusNoContent)
+}
+
+// pushAppUnsupportedDetail diz ao cliente que o servidor não envia push ao app
+// dele e quais apps ("provider/app_id") aceita.
+func pushAppUnsupportedDetail(accepted []string) string {
+	if len(accepted) == 0 {
+		return "este servidor não envia push a nenhum app"
+	}
+	return "este servidor só envia push aos apps: " + strings.Join(accepted, ", ")
 }
 
 // RemovePushDeviceHandler implementa DELETE /users/me/push-device.

@@ -1,9 +1,10 @@
 // Package config carrega a configuração do papo-push a partir das variáveis
 // de ambiente (godotenv + fallbacks). O worker é o único processo que possui
-// credenciais de entrega (FCM direto ou relay remoto).
+// credenciais de entrega (FCM direto ou relay remoto), uma por app.
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -15,27 +16,47 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// LegacyProviderName é o nome do único provider do modo legado (PUSH_PROVIDERS
-// ausente), configurado por GOOGLE_APPLICATION_CREDENTIALS ou
-// FCM_RELAY_URL + FCM_RELAY_TOKEN.
-const LegacyProviderName = "fcm"
+// FCMProvider é o provider (transporte) do Firebase Cloud Messaging, o único
+// pelo qual o papo-push entrega hoje.
+const FCMProvider = "fcm"
 
-// providerNameRe é o formato válido de um nome de provider em PUSH_PROVIDERS.
-var providerNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+// appIDRe é o formato aceito de um app_id (no FCM, o ID do projeto Firebase).
+// O backend valida o app_id do registro com a mesma regra.
+var appIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
-// ProviderConfig é a configuração de entrega de um provider: FCM direto
-// (Credentials) ou relay remoto (RelayURL + RelayToken). Exatamente um dos
-// dois modos.
-type ProviderConfig struct {
-	Name        string
+// App identifica um app a que o papo-push entrega: o provider e o app_id nele
+// (no FCM, o ID do projeto Firebase com que o app foi compilado). Um token só
+// aceita push das credenciais do app que o gerou.
+type App struct {
+	Provider string
+	AppID    string
+}
+
+// String devolve "provider/app_id", para logs e mensagens de erro.
+func (a App) String() string {
+	return a.Provider + "/" + a.AppID
+}
+
+// RelayConfig é um relay remoto que entrega pelo FCM em nome de um app: o
+// relay guarda a credencial do projeto, o papo-push só conhece URL e token.
+type RelayConfig struct {
+	AppID string
+	URL   string
+	Token string
+}
+
+// AppConfig é como entregar a um app: FCM direto (Credentials, o arquivo do
+// service account do projeto) ou relay remoto (RelayURL + RelayToken).
+type AppConfig struct {
+	App
 	Credentials string
 	RelayURL    string
 	RelayToken  string
 }
 
-// IsRelay indica se o provider entrega por relay remoto (senão, FCM direto).
-func (p ProviderConfig) IsRelay() bool {
-	return p.RelayURL != ""
+// IsRelay indica se o app é entregue por relay remoto (senão, FCM direto).
+func (a AppConfig) IsRelay() bool {
+	return a.RelayURL != ""
 }
 
 // Config é a configuração do papo-push.
@@ -43,14 +64,19 @@ type Config struct {
 	// Banco (mesmo PostgreSQL do backend).
 	DatabaseURL string
 
-	// Entrega: FCM direto (FCMRelayURL vazio) ou relay remoto (URL definido).
-	FCMRelayURL            string
-	FCMRelayToken          string
-	GoogleApplicationCreds string
+	// FCMCredentials são os arquivos de service account do FCM direto, um por
+	// projeto Firebase (PUSH_FCM_CREDENTIALS e GOOGLE_APPLICATION_CREDENTIALS).
+	// O app_id de cada um é o project_id que o próprio arquivo traz.
+	FCMCredentials []string
+	// FCMRelays são os relays de PUSH_FCM_RELAYS, cada um com o app_id que
+	// atende e o token de PUSH_FCM_RELAY_TOKENS.
+	FCMRelays []RelayConfig
 
-	// Providers lista os providers de PUSH_PROVIDERS, na ordem informada. Vazio
-	// = modo legado (um único provider "fcm", ver LegacyProviderName).
-	Providers []ProviderConfig
+	// retired lista as variáveis antigas definidas (PUSH_PROVIDERS,
+	// FCM_RELAY_*), que Validate recusa em vez de ignorar.
+	retired []string
+	// relaysErr é o erro de leitura de PUSH_FCM_RELAYS/PUSH_FCM_RELAY_TOKENS.
+	relaysErr error
 
 	// Worker.
 	PushWorkers        int
@@ -66,128 +92,177 @@ func Load() *Config {
 	if err := godotenv.Load(); err != nil {
 		logrus.Info("Arquivo .env não encontrado, usando variáveis de ambiente")
 	}
-	return &Config{
-		DatabaseURL:            getEnv("DATABASE_URL", ""),
-		FCMRelayURL:            getEnv("FCM_RELAY_URL", ""),
-		FCMRelayToken:          getEnv("FCM_RELAY_TOKEN", ""),
-		GoogleApplicationCreds: getEnv("GOOGLE_APPLICATION_CREDENTIALS", ""),
-		PushWorkers:            getEnvInt("PUSH_WORKERS", 2),
-		PushBatchSize:          getEnvInt("PUSH_BATCH_SIZE", 50),
-		PushMaxAttempts:        getEnvInt("PUSH_MAX_ATTEMPTS", 8),
-		PushRequestTimeout:     time.Duration(getEnvInt("PUSH_REQUEST_TIMEOUT", 5)) * time.Second,
-		PushHealthPort:         getEnvInt("PUSH_HEALTH_PORT", 9473),
-		PushPreview:            getEnv("PUSH_PREVIEW", "full"),
-		Providers:              loadProviders(os.LookupEnv),
+	cfg := &Config{
+		DatabaseURL:        getEnv("DATABASE_URL", ""),
+		PushWorkers:        getEnvInt("PUSH_WORKERS", 2),
+		PushBatchSize:      getEnvInt("PUSH_BATCH_SIZE", 50),
+		PushMaxAttempts:    getEnvInt("PUSH_MAX_ATTEMPTS", 8),
+		PushRequestTimeout: time.Duration(getEnvInt("PUSH_REQUEST_TIMEOUT", 5)) * time.Second,
+		PushHealthPort:     getEnvInt("PUSH_HEALTH_PORT", 9473),
+		PushPreview:        getEnv("PUSH_PREVIEW", "full"),
 	}
+	cfg.loadApps(os.LookupEnv)
+	return cfg
 }
 
-// providerEnvPrefix devolve o prefixo das variáveis de um provider:
-// PUSH_PROVIDER_<NOME>_ (nome em maiúsculas, "-" vira "_").
-func providerEnvPrefix(name string) string {
-	return "PUSH_PROVIDER_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_"
-}
+// retiredVars são as variáveis de push que não valem mais: o app de cada
+// credencial vem do próprio arquivo ou da lista de relays, e não de um nome.
+var retiredVars = []string{"PUSH_PROVIDERS", "FCM_RELAY_URL", "FCM_RELAY_TOKEN"}
 
-// loadProviders lê PUSH_PROVIDERS e as variáveis de cada provider. Itens
-// vazios são ignorados; sem nenhum item o resultado é nil (modo legado). A
-// validação dos nomes e dos modos fica em Validate.
-func loadProviders(lookup func(string) (string, bool)) []ProviderConfig {
+// loadApps lê as credenciais e os relays do ambiente. Itens vazios são
+// ignorados; a validação fica em Validate.
+func (c *Config) loadApps(lookup func(string) (string, bool)) {
 	get := func(key string) string {
 		v, _ := lookup(key)
 		return strings.TrimSpace(v)
 	}
-	var providers []ProviderConfig
-	for _, name := range strings.Split(get("PUSH_PROVIDERS"), ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		prefix := providerEnvPrefix(name)
-		providers = append(providers, ProviderConfig{
-			Name:        name,
-			Credentials: get(prefix + "CREDENTIALS"),
-			RelayURL:    get(prefix + "RELAY_URL"),
-			RelayToken:  get(prefix + "RELAY_TOKEN"),
-		})
+	c.FCMCredentials = splitList(get("PUSH_FCM_CREDENTIALS"))
+	if legacy := get("GOOGLE_APPLICATION_CREDENTIALS"); legacy != "" {
+		c.FCMCredentials = append(c.FCMCredentials, legacy)
 	}
-	return providers
-}
-
-// ResolvedProviders devolve os providers efetivos: os de PUSH_PROVIDERS ou,
-// no modo legado, o provider único "fcm" montado das variáveis antigas.
-func (c *Config) ResolvedProviders() []ProviderConfig {
-	if len(c.Providers) > 0 {
-		return c.Providers
-	}
-	return []ProviderConfig{{
-		Name:        LegacyProviderName,
-		Credentials: c.GoogleApplicationCreds,
-		RelayURL:    c.FCMRelayURL,
-		RelayToken:  c.FCMRelayToken,
-	}}
-}
-
-// LegacyProviders indica o modo legado (PUSH_PROVIDERS ausente): todos os
-// dispositivos do usuário são enviados pelo provider único, qualquer que seja
-// o provider registrado.
-func (c *Config) LegacyProviders() bool {
-	return len(c.Providers) == 0
-}
-
-// validateLegacy valida o modo legado, como antes de PUSH_PROVIDERS existir.
-func (c *Config) validateLegacy() error {
-	switch {
-	case c.FCMRelayURL == "":
-		if c.GoogleApplicationCreds == "" {
-			return fmt.Errorf("GOOGLE_APPLICATION_CREDENTIALS ausente: necessário para envio direto ao FCM")
+	c.FCMRelays, c.relaysErr = parseRelays(get("PUSH_FCM_RELAYS"), get("PUSH_FCM_RELAY_TOKENS"))
+	c.retired = nil
+	for _, key := range retiredVars {
+		if get(key) != "" {
+			c.retired = append(c.retired, key)
 		}
-	case c.FCMRelayToken == "":
-		return fmt.Errorf("FCM_RELAY_TOKEN ausente: necessário para autenticar no relay %s", c.FCMRelayURL)
+	}
+}
+
+// splitList separa uma lista por vírgulas, sem espaços nas pontas nem itens vazios.
+func splitList(value string) []string {
+	var out []string
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// parsePairs lê uma lista "app_id=valor,app_id=valor" (só o primeiro "="
+// separa) e devolve os valores e a ordem dos app_id. Os erros citam a
+// variável e o app_id, nunca o valor, que pode ser um token.
+func parsePairs(name, value string) (map[string]string, []string, error) {
+	pairs := make(map[string]string)
+	var order []string
+	for _, item := range splitList(value) {
+		appID, v, ok := strings.Cut(item, "=")
+		appID, v = strings.TrimSpace(appID), strings.TrimSpace(v)
+		if !ok || appID == "" || v == "" {
+			return nil, nil, fmt.Errorf("item inválido em %s: use app_id=valor", name)
+		}
+		if _, dup := pairs[appID]; dup {
+			return nil, nil, fmt.Errorf("app_id repetido em %s: %q", name, appID)
+		}
+		pairs[appID] = v
+		order = append(order, appID)
+	}
+	return pairs, order, nil
+}
+
+// parseRelays junta PUSH_FCM_RELAYS (app_id=url) e PUSH_FCM_RELAY_TOKENS
+// (app_id=token): todo relay precisa de um token, e todo token de um relay.
+func parseRelays(urls, tokens string) ([]RelayConfig, error) {
+	urlByApp, order, err := parsePairs("PUSH_FCM_RELAYS", urls)
+	if err != nil {
+		return nil, err
+	}
+	tokenByApp, tokenOrder, err := parsePairs("PUSH_FCM_RELAY_TOKENS", tokens)
+	if err != nil {
+		return nil, err
+	}
+	relays := make([]RelayConfig, 0, len(order))
+	for _, appID := range order {
+		token, ok := tokenByApp[appID]
+		if !ok {
+			return nil, fmt.Errorf("relay do app %q sem token em PUSH_FCM_RELAY_TOKENS", appID)
+		}
+		relays = append(relays, RelayConfig{AppID: appID, URL: urlByApp[appID], Token: token})
+	}
+	for _, appID := range tokenOrder {
+		if _, ok := urlByApp[appID]; !ok {
+			return nil, fmt.Errorf("token do app %q em PUSH_FCM_RELAY_TOKENS sem relay em PUSH_FCM_RELAYS", appID)
+		}
+	}
+	return relays, nil
+}
+
+// validateApps valida a configuração de entrega sem ler os arquivos de
+// credencial (isso fica em ResolveApps).
+func (c *Config) validateApps() error {
+	if len(c.retired) > 0 {
+		return fmt.Errorf("%s não é mais usado: liste os arquivos de service account em PUSH_FCM_CREDENTIALS "+
+			"(o app de cada um é o project_id do arquivo) e os relays em PUSH_FCM_RELAYS + PUSH_FCM_RELAY_TOKENS",
+			strings.Join(c.retired, ", "))
+	}
+	if c.relaysErr != nil {
+		return c.relaysErr
+	}
+	if len(c.FCMCredentials) == 0 && len(c.FCMRelays) == 0 {
+		return fmt.Errorf("nenhum app de push configurado: defina PUSH_FCM_CREDENTIALS (FCM direto) " +
+			"ou PUSH_FCM_RELAYS + PUSH_FCM_RELAY_TOKENS (relay)")
+	}
+	for _, r := range c.FCMRelays {
+		if !appIDRe.MatchString(r.AppID) {
+			return fmt.Errorf("app_id inválido em PUSH_FCM_RELAYS: %q (use %s)", r.AppID, appIDRe)
+		}
 	}
 	return nil
 }
 
-// validateProvider valida o nome e o modo de entrega de um provider de
-// PUSH_PROVIDERS: exatamente um entre FCM direto e relay.
-func validateProvider(p ProviderConfig) error {
-	if !providerNameRe.MatchString(p.Name) {
-		return fmt.Errorf("nome de provider inválido em PUSH_PROVIDERS: %q (use %s)", p.Name, providerNameRe)
+// ResolveApps monta os apps de entrega: um por arquivo de credencial, com o
+// app_id lido do arquivo por projectID, e um por relay. Um app configurado
+// duas vezes é erro.
+func (c *Config) ResolveApps(projectID func(credentialsFile string) (string, error)) ([]AppConfig, error) {
+	apps := make([]AppConfig, 0, len(c.FCMCredentials)+len(c.FCMRelays))
+	seen := make(map[App]struct{})
+	add := func(a AppConfig) error {
+		if _, dup := seen[a.App]; dup {
+			return fmt.Errorf("app de push configurado duas vezes: %s", a.App)
+		}
+		seen[a.App] = struct{}{}
+		apps = append(apps, a)
+		return nil
 	}
-	prefix := providerEnvPrefix(p.Name)
-	credsVar, urlVar, tokenVar := prefix+"CREDENTIALS", prefix+"RELAY_URL", prefix+"RELAY_TOKEN"
-	direct := p.Credentials != ""
-	relay := p.RelayURL != "" || p.RelayToken != ""
-	switch {
-	case direct && relay:
-		return fmt.Errorf("provider %s com modos misturados: %s e %s/%s definidos; use FCM direto ou relay, não os dois",
-			p.Name, credsVar, urlVar, tokenVar)
-	case !direct && !relay:
-		return fmt.Errorf("provider %s sem configuração: defina %s (FCM direto) ou %s + %s (relay)",
-			p.Name, credsVar, urlVar, tokenVar)
-	case relay && p.RelayURL == "":
-		return fmt.Errorf("%s ausente: necessário para o relay do provider %s", urlVar, p.Name)
-	case relay && p.RelayToken == "":
-		return fmt.Errorf("%s ausente: necessário para autenticar no relay %s", tokenVar, p.RelayURL)
+	for _, file := range c.FCMCredentials {
+		id, err := projectID(file)
+		if err != nil {
+			return nil, err
+		}
+		if !appIDRe.MatchString(id) {
+			return nil, fmt.Errorf("project_id inválido no service account %s: %q", file, id)
+		}
+		if err := add(AppConfig{App: App{Provider: FCMProvider, AppID: id}, Credentials: file}); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	for _, r := range c.FCMRelays {
+		app := AppConfig{App: App{Provider: FCMProvider, AppID: r.AppID}, RelayURL: r.URL, RelayToken: r.Token}
+		if err := add(app); err != nil {
+			return nil, err
+		}
+	}
+	return apps, nil
 }
 
-// validateProviders valida o modo legado ou, com PUSH_PROVIDERS, cada provider
-// e a unicidade dos nomes.
-func (c *Config) validateProviders() error {
-	if c.LegacyProviders() {
-		return c.validateLegacy()
+// ServiceAccountProjectID lê o project_id de um arquivo de service account do
+// Google. O erro nunca traz o conteúdo do arquivo, que tem a chave privada.
+func ServiceAccountProjectID(credentialsFile string) (string, error) {
+	data, err := os.ReadFile(credentialsFile)
+	if err != nil {
+		return "", fmt.Errorf("falha ao ler o service account %s: %w", credentialsFile, err)
 	}
-	seen := make(map[string]struct{}, len(c.Providers))
-	for _, p := range c.Providers {
-		if _, dup := seen[p.Name]; dup {
-			return fmt.Errorf("provider duplicado em PUSH_PROVIDERS: %q", p.Name)
-		}
-		seen[p.Name] = struct{}{}
-		if err := validateProvider(p); err != nil {
-			return err
-		}
+	var account struct {
+		ProjectID string `json:"project_id"`
 	}
-	return nil
+	if err := json.Unmarshal(data, &account); err != nil {
+		return "", fmt.Errorf("service account %s não é um JSON válido", credentialsFile)
+	}
+	if account.ProjectID == "" {
+		return "", fmt.Errorf("service account %s sem project_id", credentialsFile)
+	}
+	return account.ProjectID, nil
 }
 
 // Validate valida a configuração conforme o modo de entrega.
@@ -213,7 +288,7 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("PUSH_PREVIEW inválido: use full, generic ou hidden")
 	}
-	return c.validateProviders()
+	return c.validateApps()
 }
 
 func getEnv(key string, defaultValue string) string {

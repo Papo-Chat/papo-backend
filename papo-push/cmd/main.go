@@ -1,10 +1,10 @@
 // Command papo-push é o worker de entrega de push do Papo. Ele consome a
 // push_outbox (PostgreSQL), resolve os dispositivos do usuário e envia o push
-// via FCM direto (GOOGLE_APPLICATION_CREDENTIALS) ou relay remoto
-// (FCM_RELAY_URL + FCM_RELAY_TOKEN); com PUSH_PROVIDERS, cada provider tem a
-// sua credencial ou relay (PUSH_PROVIDER_<NOME>_*). É o único processo responsável pela
-// entrega push; o papo-backend só grava jobs na outbox e supervisiona este
-// processo.
+// pela credencial do app de cada dispositivo: FCM direto (um service account
+// por projeto Firebase em PUSH_FCM_CREDENTIALS) ou relay remoto
+// (PUSH_FCM_RELAYS + PUSH_FCM_RELAY_TOKENS). É o único processo responsável
+// pela entrega push; o papo-backend só grava jobs na outbox e supervisiona
+// este processo.
 package main
 
 import (
@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"papo/push/internal/config"
 	"papo/push/internal/delivery"
@@ -41,18 +42,29 @@ func main() {
 		}
 	}()
 
-	// Delivery: um por provider. Sem PUSH_PROVIDERS há só o provider legado
-	// "fcm" (FCM direto ou relay, conforme FCM_RELAY_URL).
-	deliverers, deliveryMode, err := buildDeliverers(cfg)
+	// Delivery: um por app (provider + app_id), com o app_id do FCM direto
+	// lido do próprio service account.
+	apps, err := cfg.ResolveApps(config.ServiceAccountProjectID)
+	if err != nil {
+		slog.Error("falha ao ler os apps de push", "err", err)
+		os.Exit(1)
+	}
+	deliverers, err := buildDeliverers(cfg, apps)
 	if err != nil {
 		slog.Error("falha ao inicializar a entrega push", "err", err)
 		os.Exit(1)
 	}
 
+	// Publica os apps atendidos: o backend só aceita registrar dispositivos deles.
+	if err := publishApps(db, apps); err != nil {
+		slog.Error("falha ao publicar os apps de push", "err", err)
+		os.Exit(1)
+	}
+
 	// Health endpoint (127.0.0.1:PUSH_HEALTH_PORT) — usado pelo supervisor.
-	healthServer := health.New(cfg, db.Ping, deliveryMode)
+	healthServer := health.New(cfg, db.Ping, config.FCMProvider)
 	go func() {
-		slog.Info("healthz ouvindo em 127.0.0.1", "port", cfg.PushHealthPort, "delivery", deliveryMode)
+		slog.Info("healthz ouvindo em 127.0.0.1", "port", cfg.PushHealthPort)
 		if err := healthServer.Start(); err != nil {
 			slog.Error("falha no endpoint de health", "err", err)
 		}
@@ -67,7 +79,7 @@ func main() {
 		"workers", cfg.PushWorkers,
 		"batch_size", cfg.PushBatchSize,
 		"max_attempts", cfg.PushMaxAttempts,
-		"delivery", deliveryMode,
+		"apps", len(apps),
 	)
 	if err := w.Run(ctx); err != nil {
 		slog.Error("falha no worker de push", "err", err)
@@ -75,30 +87,33 @@ func main() {
 	slog.Info("papo-push encerrado")
 }
 
-// buildDeliverers cria a entrega de cada provider configurado e devolve o modo
-// para o health: "fcm" ou "relay" no modo legado; "providers" com PUSH_PROVIDERS.
-func buildDeliverers(cfg *config.Config) (map[string]delivery.Delivery, string, error) {
-	providers := cfg.ResolvedProviders()
-	deliverers := make(map[string]delivery.Delivery, len(providers))
-	for _, p := range providers {
+// buildDeliverers cria a entrega de cada app configurado.
+func buildDeliverers(cfg *config.Config, apps []config.AppConfig) (map[config.App]delivery.Delivery, error) {
+	deliverers := make(map[config.App]delivery.Delivery, len(apps))
+	for _, a := range apps {
 		var d delivery.Delivery
 		var err error
-		if p.IsRelay() {
-			d, err = delivery.NewRelay(p.RelayURL, p.RelayToken, cfg.PushRequestTimeout)
+		if a.IsRelay() {
+			d, err = delivery.NewRelay(a.RelayURL, a.RelayToken, cfg.PushRequestTimeout)
 		} else {
-			d, err = delivery.NewFCM(p.Credentials)
+			d, err = delivery.NewFCM(a.Credentials)
 		}
 		if err != nil {
-			return nil, "", fmt.Errorf("provider %s: %w", p.Name, err)
+			return nil, fmt.Errorf("app %s: %w", a.App, err)
 		}
-		deliverers[p.Name] = d
-		slog.Info("provider de push configurado", "provider", p.Name, "relay", p.IsRelay())
+		deliverers[a.App] = d
+		slog.Info("app de push configurado", "app", a.App.String(), "relay", a.IsRelay())
 	}
-	if !cfg.LegacyProviders() {
-		return deliverers, "providers", nil
+	return deliverers, nil
+}
+
+// publishApps grava em push_apps os apps que este papo-push entrega.
+func publishApps(db *store.Store, apps []config.AppConfig) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	list := make([]config.App, 0, len(apps))
+	for _, a := range apps {
+		list = append(list, a.App)
 	}
-	if providers[0].IsRelay() {
-		return deliverers, "relay", nil
-	}
-	return deliverers, "fcm", nil
+	return db.ReplacePushApps(ctx, list)
 }

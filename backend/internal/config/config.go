@@ -98,13 +98,10 @@ type Config struct {
 
 	// Push notifications: o backend NUNCA envia push; USE_FCM_RELAY=false
 	// desativa por completo (nenhum papo-push iniciado). Quando habilitado,
-	// o backend supervisiona o processo papo-push (os/exec, ver pacote push).
-	// FCM_RELAY_URL vazio → papo-push fala direto com o FCM (precisa de
-	// GOOGLE_APPLICATION_CREDENTIALS); definido → papo-push encaminha ao
-	// relay remoto (autenticado por FCM_RELAY_TOKEN).
+	// o backend supervisiona o processo papo-push (os/exec, ver pacote push),
+	// que lê as credenciais de cada app (PUSH_FCM_CREDENTIALS,
+	// PUSH_FCM_RELAYS) e as publica em push_apps.
 	UseFCMRelay        bool
-	FCMRelayURL        string
-	FCMRelayToken      string
 	FCMRelayBinary     string
 	FCMRelayRestartMax int
 	PushHealthPort     int
@@ -113,10 +110,6 @@ type Config struct {
 	PushMaxAttempts    int
 	PushRequestTimeout time.Duration
 	PushPreview        string
-	// PushProviders são os nomes de PUSH_PROVIDERS (mesma variável do
-	// papo-push). Vazio = modo legado: PUT /users/me/push-device aceita
-	// qualquer provider. Definido: só os nomes listados são aceitos.
-	PushProviders []string
 }
 
 var (
@@ -209,8 +202,6 @@ func LoadConfig() *Config {
 		ModerationGoreThreshold:   getEnvFloat("MODERATION_GORE_THRESHOLD", 0.8),
 
 		UseFCMRelay:        getEnvBool("USE_FCM_RELAY", false),
-		FCMRelayURL:        getEnv("FCM_RELAY_URL", ""),
-		FCMRelayToken:      getEnv("FCM_RELAY_TOKEN", ""),
 		FCMRelayBinary:     getEnv("FCM_RELAY_BINARY", "./papo-push"),
 		FCMRelayRestartMax: getEnvInt("FCM_RELAY_RESTART_MAX", 10),
 		PushHealthPort:     getEnvInt("PUSH_HEALTH_PORT", 9473),
@@ -219,7 +210,6 @@ func LoadConfig() *Config {
 		PushMaxAttempts:    getEnvInt("PUSH_MAX_ATTEMPTS", 8),
 		PushRequestTimeout: time.Duration(getEnvInt("PUSH_REQUEST_TIMEOUT", 5)) * time.Second,
 		PushPreview:        getEnv("PUSH_PREVIEW", "full"),
-		PushProviders:      getEnvList("PUSH_PROVIDERS", nil),
 	})
 
 	return configInstance.Load()

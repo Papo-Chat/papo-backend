@@ -27,7 +27,7 @@ type Health struct {
 	delivery string
 }
 
-// New cria um Health. deliveryMode é "fcm" ou "relay" (modo legado) ou "providers" (PUSH_PROVIDERS).
+// New cria um Health. deliveryMode é o provider pelo qual o papo-push entrega ("fcm").
 func New(cfg *config.Config, dbPing func(ctx context.Context) error, deliveryMode string) *Health {
 	return &Health{
 		cfg:      cfg,
