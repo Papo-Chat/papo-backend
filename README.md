@@ -259,20 +259,18 @@ TURN_SECRET=
 VOICE_ICE_UDP_PORT=50000
 
 #FCM Notifications
-#USE_FCM_RELAY sem FCM_RELAY_URL roda um worker de notificações usando as credenciais informadas,com FCM_RELAY_URL acessa um worker WEB.
+#USE_FCM_RELAY=true liga o worker de push (papo-push), que entrega a cada app pela credencial do projeto Firebase dele.
 USE_FCM_RELAY=false
-FCM_RELAY_URL=
-GOOGLE_APPLICATION_CREDENTIALS=credenciais
 
-#Vários provedores de push (opcional). Sem PUSH_PROVIDERS vale o modo acima: um único provedor "fcm"
-#que recebe todos os dispositivos, e o backend aceita qualquer "provider" em PUT /users/me/push-device.
-#Com PUSH_PROVIDERS, cada nome precisa de PUSH_PROVIDER_<NOME>_CREDENTIALS (FCM direto) ou de
-#PUSH_PROVIDER_<NOME>_RELAY_URL + PUSH_PROVIDER_<NOME>_RELAY_TOKEN (relay); <NOME> em maiúsculas, "-" vira "_".
-#Dispositivos de provedores fora da lista não recebem push, e o backend rejeita o registro com 400.
-#PUSH_PROVIDERS=fcm,meu-fork
-#PUSH_PROVIDER_FCM_CREDENTIALS=/etc/papo/fcm-oficial.json
-#PUSH_PROVIDER_MEU_FORK_RELAY_URL=https://relay.example.com
-#PUSH_PROVIDER_MEU_FORK_RELAY_TOKEN=troque-este-token
+#Um service account por projeto Firebase, separados por vírgula: o app_id de cada um é o project_id do arquivo,
+#e o app informa o mesmo valor ("app_id") em PUT /users/me/push-device. Nenhum nome precisa ser combinado.
+#GOOGLE_APPLICATION_CREDENTIALS, se definido, entra na lista.
+PUSH_FCM_CREDENTIALS=/etc/papo/papo-mobile.json
+#Relay remoto, quando a credencial fica com quem mantém o app: um par "app_id=valor" por app.
+#PUSH_FCM_RELAYS=meu-fork-123=https://relay.example.com
+#PUSH_FCM_RELAY_TOKENS=meu-fork-123=troque-este-token
+#O backend recusa (400 push-app-unsupported) o registro de um app sem credencial.
+#PUSH_PROVIDERS, PUSH_PROVIDER_* e FCM_RELAY_URL/FCM_RELAY_TOKEN não são mais usados.
 ```
 
 ## API
