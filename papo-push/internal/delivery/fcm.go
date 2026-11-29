@@ -46,6 +46,11 @@ func (d *FCMDelivery) buildMessage(m Message, t Target) *messaging.Message {
 		},
 		Data: m.Data,
 	}
+	if m.Tag != "" {
+		// No Android o FCM publica a notificação com esta tag; cada mensagem tem a
+		// sua, então nenhuma substitui outra.
+		msg.Android = &messaging.AndroidConfig{Notification: &messaging.AndroidNotification{Tag: m.Tag}}
+	}
 	return msg
 }
 

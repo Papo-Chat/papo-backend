@@ -14,6 +14,11 @@ type Message struct {
 	// "notification_id" é incluída apenas quando existe (eventos efêmeros
 	// não têm row de notificação).
 	Data map[string]string
+	// Tag marca a notificação no aparelho com a conversa e a mensagem
+	// ("papo:<channel_id>:<message_id>"), para o app achar e tirar as
+	// notificações de uma conversa quando ela é lida. Vazio = sem marca (o
+	// aparelho cria uma por push, como antes).
+	Tag string
 }
 
 // Target é um dispositivo (token + plataforma).
