@@ -81,7 +81,10 @@ func ValidateImage(content []byte, maxDim int) error {
 //
 // Formatos aceitos: jpeg, png, webp e gif (detectados por magic bytes).
 // Saída: WebP q80 (deepteams/webp, pure Go) — re-encode neutraliza
-// metadados hostis/EXIF do original. GIF animado vira thumbnail animada
+// metadados hostis/EXIF do original: a saída nunca carrega metadados. Antes
+// disso, a orientação EXIF do original (JPEG e WebP; ver imageOrientation) é
+// lida e aplicada aos pixels, então a thumbnail sai em pé e a largura e a
+// altura retornadas são as da imagem já orientada. GIF animado vira thumbnail animada
 // (GIF, máx. MaxGIFFrames frames, saída ≤ MaxGIFThumbSize); qualquer falha
 // no caminho animado faz fallback para thumbnail estática (WebP) do frame 0.
 // Demais MIMEs retornam ErrNotProcessableImage.
@@ -143,7 +146,11 @@ func generateStaticThumbnail(content []byte, maxDim int, ctx context.Context) ([
 		return nil, "", 0, 0, fmt.Errorf("dimensões da imagem (%dx%d) excedem o limite", b.Dx(), b.Dy())
 	}
 
-	img = resizeImage(img, maxDim)
+	// image.Decode devolve os pixels como gravados e ignora o EXIF: a
+	// orientação é lida do original e aplicada depois do resize (menos
+	// pixels). Largura e altura retornadas são as da imagem já em pé.
+	orientation := imageOrientation(content)
+	img = applyOrientation(resizeImage(img, maxDim), orientation)
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	return encodeStatic(img, w, h)
 }
