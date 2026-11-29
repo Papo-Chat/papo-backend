@@ -57,6 +57,11 @@ func (d *RelayDelivery) Send(ctx context.Context, message Message, targets []Tar
 		},
 		Data: message.Data,
 	}
+	if message.Tag != "" {
+		// Campo opcional: o relay o repassa como a tag da notificação no Android;
+		// um relay que não o conhece o ignora.
+		reqBody.Notification["tag"] = message.Tag
+	}
 	for i, t := range targets {
 		reqBody.Targets[i] = relayTarget{Token: t.Token, Platform: t.Platform}
 	}

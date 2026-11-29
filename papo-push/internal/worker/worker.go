@@ -279,7 +279,18 @@ func buildMessage(payload models.PushJobPayload, preview string) delivery.Messag
 		Title: title,
 		Body:  body,
 		Data:  data,
+		Tag:   notificationTag(payload.ChannelID, payload.MessageID),
 	}
+}
+
+// notificationTag monta a marca da notificação no aparelho,
+// "papo:<channel_id>:<message_id>": o app tira as de uma conversa pelo prefixo
+// do canal quando ela é lida. Sem canal ou sem mensagem não há marca.
+func notificationTag(channelID, messageID string) string {
+	if channelID == "" || messageID == "" {
+		return ""
+	}
+	return "papo:" + channelID + ":" + messageID
 }
 
 // buildLastError constrói o resumo do erro para a coluna last_error.
