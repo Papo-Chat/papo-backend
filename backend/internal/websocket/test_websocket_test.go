@@ -526,6 +526,7 @@ func TestEventTypeIsInbound(t *testing.T) {
 		{"presence_update", EventTypePresenceUpdate, false},
 		{"presence_sync", EventTypePresenceSync, false},
 		{"user_join", EventTypeUserJoin, false},
+		{"emoji_created", EventTypeEmojiCreated, false},
 		{"role_add", EventTypeRoleAdd, false},
 		{"role_remove", EventTypeRoleRemove, false},
 		{"heartbeat_ack", EventTypeHeartbeatAck, false},
@@ -1404,6 +1405,7 @@ func TestClientHandleInboundEvents(t *testing.T) {
 		{"tipo ausente", `{"foo":"bar"}`},
 		{"tipo outbound usado como inbound", `{"type":"message","id":"m1"}`},
 		{"avatar_update usado como inbound", `{"type":"avatar_update","user_id":"u1"}`},
+		{"emoji_created usado como inbound", `{"type":"emoji_created","emoji":{"id":"e1","name":"x","format":"PNG","created_by":null,"created_at":"2026-01-01T00:00:00Z"}}`},
 		{"typing sem canal", `{"type":"typing"}`},
 		{"typing com canal vazio", `{"type":"typing","channel_id":""}`},
 	}

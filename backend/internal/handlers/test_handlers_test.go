@@ -4260,6 +4260,161 @@ func TestCreateEmojiRouteForbiddenWithoutPermission(t *testing.T) {
 		"usuário não possui a permissão necessária para esta operação")
 }
 
+// --- emoji_created (websocket) ---
+
+// dialEmojiEventsWS conecta um cliente websocket com o token dado e consome o
+// presence_sync inicial, deixando a conexão pronta para os eventos do teste.
+func dialEmojiEventsWS(t *testing.T, e *echo.Echo, token string) *ws.Conn {
+	t.Helper()
+
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+
+	header := http.Header{}
+	header.Set(echo.HeaderCookie, "Auth="+token)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	conn, _, err := ws.DefaultDialer.Dial(wsURL, header)
+	if err != nil {
+		t.Fatalf("falha ao abrir conexão websocket: %v", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+
+	// primeiro evento: presence_sync da própria conexão
+	readWSMessage(t, conn)
+	return conn
+}
+
+// postEmoji envia POST /emojis com a imagem PNG válida do teste.
+func postEmoji(t *testing.T, e *echo.Echo, token, name, format string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	body, _ := json.Marshal(map[string]string{
+		"name":       name,
+		"format":     format,
+		"image_blob": base64.StdEncoding.EncodeToString(pngAvatarBytes(100, 100)),
+	})
+	return do(t, e, http.MethodPost, "/emojis", body, authCookie(token))
+}
+
+// assertEmojiCreatedEvent lê o próximo evento e confere que é um
+// emoji_created com exatamente os campos do contrato (sem image_blob) e com
+// os valores do emoji retornado por POST /emojis.
+func assertEmojiCreatedEvent(t *testing.T, conn *ws.Conn, want models.Emoji) {
+	t.Helper()
+	data := readWSMessage(t, conn)
+	t.Logf("evento recebido: %s", data)
+
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatalf("falha ao decodificar evento: %v", err)
+	}
+	if len(event) != 2 || event["type"] == nil || event["emoji"] == nil {
+		t.Fatalf("esperava somente os campos type e emoji, obtive %s", data)
+	}
+	if string(event["type"]) != `"emoji_created"` {
+		t.Fatalf("esperava tipo emoji_created, obtive %s", event["type"])
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(event["emoji"], &fields); err != nil {
+		t.Fatalf("falha ao decodificar emoji: %v", err)
+	}
+	for _, name := range []string{"id", "name", "format", "created_by", "created_at"} {
+		if _, ok := fields[name]; !ok {
+			t.Errorf("esperava o campo %q no emoji, obtive %s", name, event["emoji"])
+		}
+	}
+	if len(fields) != 5 {
+		t.Errorf("esperava exatamente 5 campos no emoji (sem image_blob), obtive %s", event["emoji"])
+	}
+
+	var got struct {
+		ID        string    `json:"id"`
+		Name      string    `json:"name"`
+		Format    string    `json:"format"`
+		CreatedBy *string   `json:"created_by"`
+		CreatedAt time.Time `json:"created_at"`
+	}
+	if err := json.Unmarshal(event["emoji"], &got); err != nil {
+		t.Fatalf("falha ao decodificar emoji: %v", err)
+	}
+	if got.ID != want.ID || got.Name != want.Name || got.Format != want.Format {
+		t.Errorf("emoji do evento %+v difere do criado %+v", got, want)
+	}
+	if got.CreatedBy == nil || want.CreatedBy == nil || *got.CreatedBy != *want.CreatedBy {
+		t.Errorf("esperava created_by %v, obtive %v", want.CreatedBy, got.CreatedBy)
+	}
+	if !got.CreatedAt.Equal(want.CreatedAt) {
+		t.Errorf("esperava created_at %s, obtive %s", want.CreatedAt, got.CreatedAt)
+	}
+}
+
+// TestCreateEmojiBroadcastsEmojiCreated garante que cada POST /emojis bem
+// sucedido distribui um único evento emoji_created, sem a imagem, a todos os
+// clientes conectados (inclusive quem não tem permissão de criar).
+func TestCreateEmojiBroadcastsEmojiCreated(t *testing.T) {
+	e := newApp()
+	go websocket.GetHub().Run()
+	ownerID, ownerToken := registerAndLogin(t, e)
+	createServerFor(t, ownerID)
+	_, memberToken := registerAndLogin(t, e)
+
+	ownerConn := dialEmojiEventsWS(t, e, ownerToken)
+	memberConn := dialEmojiEventsWS(t, e, memberToken)
+	// a conexão do membro gera um presence_update para a do dono
+	readWSMessage(t, ownerConn)
+
+	first := newEmojiRoute(t, e, ownerToken)
+	second := newEmojiRoute(t, e, ownerToken)
+
+	// Dois emojis criados: cada conexão recebe um evento por emoji, na ordem,
+	// o que também prova que a criação não gera evento duplicado.
+	for name, conn := range map[string]*ws.Conn{"dono": ownerConn, "membro": memberConn} {
+		t.Run(name, func(t *testing.T) {
+			assertEmojiCreatedEvent(t, conn, first)
+			assertEmojiCreatedEvent(t, conn, second)
+		})
+	}
+}
+
+// TestCreateEmojiFailuresDoNotBroadcast garante que criações que falham
+// (permissão, validação, nome em uso) não distribuem emoji_created: depois
+// das falhas, o primeiro evento recebido é o do emoji criado com sucesso.
+func TestCreateEmojiFailuresDoNotBroadcast(t *testing.T) {
+	e := newApp()
+	go websocket.GetHub().Run()
+	ownerID, ownerToken := registerAndLogin(t, e)
+	createServerFor(t, ownerID)
+	_, strangerToken := registerAndLogin(t, e)
+	existing := newEmojiRoute(t, e, ownerToken)
+
+	conn := dialEmojiEventsWS(t, e, ownerToken)
+
+	cases := []struct {
+		name   string
+		token  string
+		emoji  string
+		format string
+		status int
+	}{
+		{"sem permissão", strangerToken, "emoji_" + randHex(8), "PNG", http.StatusForbidden},
+		{"formato inválido", ownerToken, "emoji_" + randHex(8), "BMP", http.StatusBadRequest},
+		{"nome vazio", ownerToken, "", "PNG", http.StatusBadRequest},
+		{"nome em uso", ownerToken, existing.Name, "PNG", http.StatusConflict},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postEmoji(t, e, tc.token, tc.emoji, tc.format)
+			if rec.Code != tc.status {
+				t.Fatalf("esperava status %d, obtive %d (corpo: %s)", tc.status, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	created := newEmojiRoute(t, e, ownerToken)
+	assertEmojiCreatedEvent(t, conn, created)
+}
+
 func TestDeleteEmojiRouteAuthor(t *testing.T) {
 	e := newApp()
 	userID, _ := registerAndLogin(t, e)

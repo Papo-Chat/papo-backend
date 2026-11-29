@@ -8,6 +8,7 @@ import (
 	"papo/internal/middleware"
 	"papo/internal/services"
 	"papo/internal/utils"
+	"papo/internal/websocket"
 
 	"github.com/labstack/echo/v4"
 )
@@ -87,6 +88,18 @@ func CreateEmojiHandler(baseURL string, c echo.Context) error {
 		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
 			"internal", "Erro interno", "falha ao criar o emoji")
 	}
+
+	// Notifica os clientes conectados do novo emoji (emoji_created), sem a imagem.
+	websocket.GetHub().Broadcast(websocket.EmojiCreatedOutbound{
+		Type: websocket.EventTypeEmojiCreated,
+		Emoji: websocket.EmojiSummary{
+			ID:        emoji.ID,
+			Name:      emoji.Name,
+			Format:    emoji.Format,
+			CreatedBy: emoji.CreatedBy,
+			CreatedAt: emoji.CreatedAt,
+		},
+	})
 
 	return c.JSON(http.StatusCreated, emoji)
 }
