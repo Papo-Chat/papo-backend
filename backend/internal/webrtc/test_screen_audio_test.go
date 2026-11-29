@@ -178,6 +178,7 @@ func TestScreenAudioRoutesKindAndRelease(t *testing.T) {
 	sub := &Peer{
 		m:                m,
 		room:             room,
+		id:               "viewer-peer",
 		userID:           "viewer",
 		signalingClient:  "viewer-client",
 		pendingVideoSubs: map[string]pendingVideoSubscription{},
@@ -213,6 +214,9 @@ func TestScreenAudioRoutesKindAndRelease(t *testing.T) {
 		if !ok {
 			t.Fatalf("evento = %T, esperado VoiceAudioRoutes", raw)
 		}
+		if event.PeerID != sub.id || event.Revision != 1 {
+			t.Fatalf("peer/revision = %q/%d", event.PeerID, event.Revision)
+		}
 		if !sameAudioRoutes(event.Routes, want[:1]) {
 			t.Fatalf("routes após unsubscribe = %#v, esperado só o microfone", event.Routes)
 		}
@@ -226,6 +230,34 @@ func TestScreenAudioRoutesKindAndRelease(t *testing.T) {
 	case raw := <-events:
 		t.Fatalf("evento inesperado ao liberar screen: %#v", raw)
 	case <-time.After(100 * time.Millisecond):
+	}
+
+	videoLocal, err := webrtc.NewTrackLocalStaticRTP(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, "papo-video-0", "papo-video",
+	)
+	if err != nil {
+		t.Fatalf("NewTrackLocalStaticRTP: %v", err)
+	}
+	sub.videoSlots = []*slot{{peer: sub, local: videoLocal, owner: pub, kind: "screen"}}
+	sub.screenAudioSlots[0].owner = pub
+	sub.releaseAllFrom(pub)
+	select {
+	case raw := <-events:
+		event, ok := raw.(VoiceAudioRoutes)
+		if !ok || event.PeerID != sub.id || event.Revision != 2 || len(event.Routes) != 0 {
+			t.Fatalf("rotas de áudio após saída: %#v", raw)
+		}
+	default:
+		t.Fatal("saída não enviou voice_audio_routes")
+	}
+	select {
+	case raw := <-events:
+		event, ok := raw.(VoiceVideoRoutes)
+		if !ok || event.PeerID != sub.id || event.Revision != 3 || len(event.Routes) != 0 {
+			t.Fatalf("rotas de vídeo após saída: %#v", raw)
+		}
+	default:
+		t.Fatal("saída não enviou voice_video_routes")
 	}
 }
 
