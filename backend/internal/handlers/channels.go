@@ -327,6 +327,7 @@ func broadcastChannelPermissionsChanged(c echo.Context, channelID string) {
 		Name:      channel.Name,
 		Position:  channel.Position,
 		Topic:     channel.Topic,
+		ParentID:  channel.ParentID,
 	})
 }
 
