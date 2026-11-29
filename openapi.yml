@@ -2774,6 +2774,7 @@ paths:
         | `typing`         | outbound  | `{ type: "typing", channel_id, user_id, is_typing }`                                    |
         | `avatar_update`  | outbound  | `{ type: "avatar_update", user_id }`                                                    |
         | `user_join`      | outbound  | `{ type: "user_join", user_id }`                                                        |
+        | `emoji_created`  | outbound  | `{ type: "emoji_created", emoji: { id, name, format, created_by, created_at } }` (distribuído a todos os clientes conectados após `POST /emojis` ser concluído; `emoji` tem os mesmos campos de `Emoji` em `GET /emojis`, exceto `image_blob`: a imagem não trafega no websocket e é buscada por `GET /emojis`; um evento por emoji criado, nenhum quando a criação falha) |
         | `role_add`       | outbound  | `{ type: "role_add", user_id, role_id }` (role atribuída ao usuário)                     |
         | `role_remove`    | outbound  | `{ type: "role_remove", user_id, role_id }` (role removida do usuário)                   |
         | `dm_update`      | unicast   | `{ type: "dm_update", dm: DirectConversation }` (estado por usuário; usado para inserir/atualizar a DM na rail) |

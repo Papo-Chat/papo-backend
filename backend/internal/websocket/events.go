@@ -32,6 +32,7 @@ const (
 	EventTypeRoleAdd             EventType = "role_add"
 	EventTypeRoleRemove          EventType = "role_remove"
 	EventTypeDMUpdate            EventType = "dm_update"
+	EventTypeEmojiCreated        EventType = "emoji_created"
 	// Eventos de voz (canais type "voice" + SFU). Inbound: client → server.
 	// Outbound: voice_joined, voice_answer, voice_ice_candidate,
 	// voice_state_update, voice_leave, active_speaker_update, voice_audio_routes.
@@ -341,6 +342,25 @@ type RoleRemoveOutbound struct {
 	Type   EventType `json:"type"`
 	UserID string    `json:"user_id"`
 	RoleID string    `json:"role_id"`
+}
+
+// EmojiCreatedOutbound é o evento de criação de emoji (POST /emojis),
+// distribuído a todos os clientes conectados (emojis são do servidor todo).
+// O emoji vai sem a imagem: nenhum byte de imagem trafega no websocket, o
+// cliente busca o conteúdo por GET /emojis.
+type EmojiCreatedOutbound struct {
+	Type  EventType    `json:"type"`
+	Emoji EmojiSummary `json:"emoji"`
+}
+
+// EmojiSummary são os metadados de um emoji, com os mesmos nomes JSON de
+// GET /emojis, exceto image_blob.
+type EmojiSummary struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Format    string    `json:"format"`
+	CreatedBy *string   `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // DMUpdateOutbound atualiza a representação de uma conversa direta para o
