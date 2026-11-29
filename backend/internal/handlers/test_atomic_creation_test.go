@@ -194,6 +194,47 @@ func TestChangeChannelPositionChangesCategory(t *testing.T) {
 	}
 }
 
+// TestChannelPermissionChangeKeepsCategoryInEvent garante que o channel_update
+// de uma mudança de permissão traz a categoria do canal. Sem o parent_id o
+// evento saía com null, e o cliente que o aplica tirava o canal da categoria
+// até recarregar a lista.
+func TestChannelPermissionChangeKeepsCategoryInEvent(t *testing.T) {
+	e := newApp()
+	ownerID, ownerToken := registerAndLogin(t, e)
+	createServerFor(t, ownerID)
+	category := createCategoryFor(t)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+	role := createRoleFor(t, models.RolePermissions{})
+	conn := openEventSocket(t, e, ownerToken)
+
+	move, _ := json.Marshal(map[string]any{
+		"old_position": channel.Position,
+		"new_position": channel.Position,
+		"parent_id":    category.ID,
+	})
+	if rec := do(t, e, http.MethodPut, "/channels/"+channel.ID+"/change_position", move, authCookie(ownerToken)); rec.Code != http.StatusOK {
+		t.Fatalf("mover para a categoria: esperava 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	readChannelEvent(t, conn, "channel_update")
+
+	grant, _ := json.Marshal(map[string]any{
+		"permissions": models.ChannelPermission{ReadChannel: true, SendMessages: true},
+	})
+	if rec := do(t, e, http.MethodPut, "/channels/"+channel.ID+"/permissions/"+role.ID, grant, authCookie(ownerToken)); rec.Code != http.StatusOK {
+		t.Fatalf("permissão: esperava 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	if event := readChannelEvent(t, conn, "channel_update"); event.ParentID == nil || *event.ParentID != category.ID {
+		t.Errorf("channel_update da permissão sem a categoria do canal: %+v", event)
+	}
+
+	if rec := do(t, e, http.MethodDelete, "/channels/"+channel.ID+"/role/"+role.ID, nil, authCookie(ownerToken)); rec.Code != http.StatusNoContent {
+		t.Fatalf("remover a permissão: esperava 204, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	if event := readChannelEvent(t, conn, "channel_update"); event.ParentID == nil || *event.ParentID != category.ID {
+		t.Errorf("channel_update da remoção sem a categoria do canal: %+v", event)
+	}
+}
+
 // TestCreateRoleWithUsersBroadcastsRoleAdd garante que POST /roles com
 // User cria a role já atribuída, distribui um role_add por pessoa (como
 // POST /users/:user_id/roles) e conta repetições uma vez só.
