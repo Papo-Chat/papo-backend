@@ -2,6 +2,7 @@ package webrtc
 
 import (
 	"encoding/binary"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +13,8 @@ import (
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
+
+var errVideoRouteIDsExhausted = errors.New("IDs de atribuição de vídeo esgotados")
 
 // Buffers curtos absorvem jitter de scheduler sem transformar congestionamento
 // em centenas de ms de latência. Vídeo recebe mais espaço porque um frame pode
@@ -29,6 +32,7 @@ type slot struct {
 	peer   *Peer
 	sender *webrtc.RTPSender
 	local  *webrtc.TrackLocalStaticRTP
+	ssrc   uint32 // SSRC fixo do sender (evita colisão de CSRC na sessão BUNDLE)
 
 	// ocupação — guardados por peer.mu
 	owner *Peer
@@ -37,12 +41,6 @@ type slot struct {
 	fwd   *forwarder
 
 	translator ssnTranslator
-}
-
-func (t *ssnTranslator) resetSource() {
-	t.mu.Lock()
-	t.owner = nil
-	t.mu.Unlock()
 }
 
 // assignWithFanout faz o slot forwardar a track do publisher via o fanout
@@ -60,14 +58,14 @@ func (s *slot) assignWithFanout(
 		s.fwd = nil
 	}
 
-	// Toda nova atribuição representa uma nova fronteira RTP.
-	// O próximo pacote deve continuar a sequência do slot.
-	s.translator.resetSource()
-
 	s.owner = owner
 	s.kind = kind
 	s.src = track
 	s.fwd = newForwarder(s, owner, kind, fanout)
+
+	// Só o novo forwarder traduz pacotes daqui em diante. Um pacote do antigo
+	// que já foi traduzido ainda pode sair, mas leva o CSRC da época anterior.
+	s.translator.begin(s.fwd)
 
 	// Para vídeo/screen, o fanout é criado de forma lazy. Inscreva e inicie o
 	// forwarder ANTES de liberar o reader da TrackRemote; assim o keyframe
@@ -83,6 +81,7 @@ func (s *slot) assignWithFanout(
 func (s *slot) release() {
 	s.owner = nil
 	if s.fwd != nil {
+		s.translator.end(s.fwd)
 		s.fwd.finish()
 		s.fwd = nil
 	}
@@ -145,6 +144,12 @@ type forwarder struct {
 	kind   string
 	fanout *fanout
 
+	// Identificador de época de atribuição (RFC 3550 CSRC, CC=1). Imutável
+	// durante a vida do forwarder para que escritas atrasadas retenham o CSRC
+	// antigo e nunca aloquem no hot path de escrita.
+	routeID   uint32
+	routeCSRC []uint32
+
 	ch   chan *rtp.Packet
 	done chan struct{}
 	once sync.Once
@@ -162,11 +167,21 @@ func newForwarder(
 	fanout *fanout,
 ) *forwarder {
 	bufferSize := audioForwarderBuffer
+	var routeID uint32
+	var routeCSRC []uint32
 	if isVideoKind(kind) {
 		bufferSize = videoForwarderBuffer
+		if slot != nil && slot.peer != nil {
+			routeID = slot.peer.nextVideoRouteCSRCLocked()
+			if routeID != 0 {
+				routeCSRC = []uint32{routeID}
+			}
+		}
 	}
 
 	return &forwarder{
+		routeID:         routeID,
+		routeCSRC:       routeCSRC,
 		slot:            slot,
 		owner:           owner,
 		kind:            kind,
@@ -175,6 +190,22 @@ func newForwarder(
 		done:            make(chan struct{}),
 		waitingKeyframe: isVideoKind(kind),
 	}
+}
+
+// writeRTP carimba o CSRC traduzido da época de atribuição nos pacotes de
+// vídeo (RFC 3550 / RFC 7667 §3.6.2) e descarta extensões herdadas do
+// publisher para evitar colisão de extmap entre PeerConnections. A marca
+// pertence ao forwarder, então escritas atrasadas mantêm o CSRC antigo.
+func (f *forwarder) writeRTP(pkt *rtp.Packet) error {
+	if isVideoKind(f.kind) {
+		if f.routeID == 0 {
+			return errVideoRouteIDsExhausted
+		}
+		pkt.Extensions = nil
+		pkt.Extension = false
+		pkt.CSRC = f.routeCSRC
+	}
+	return f.slot.local.WriteRTP(pkt)
 }
 
 func (f *forwarder) start() { go f.run() }
@@ -208,7 +239,7 @@ func (f *forwarder) run() {
 				// o gap de SSN, continuar o frame produziria corrupção visual no
 				// decoder. Descartamos até um novo keyframe.
 				f.waitingKeyframe = true
-				f.slot.translator.resetSource()
+				f.slot.translator.restart(f)
 				f.lastKeyframePLIAt = time.Time{}
 			}
 
@@ -224,7 +255,7 @@ func (f *forwarder) run() {
 					// O SSN da fonte avançou enquanto os pacotes eram
 					// descartados. Recalcula o offset para continuar
 					// exatamente após o último SSN enviado pelo slot.
-					f.slot.translator.resetSource()
+					f.slot.translator.restart(f)
 					f.wasMuted = false
 				}
 			} else if f.waitingKeyframe {
@@ -241,12 +272,17 @@ func (f *forwarder) run() {
 				// um frame decodificável. Isso evita tela cinza quando ele entra
 				// no meio de um GOP ou perde o keyframe inicial.
 				f.waitingKeyframe = false
-				f.slot.translator.resetSource()
+				f.slot.translator.restart(f)
 			}
 
-			f.slot.translator.translate(pkt, f.owner)
+			switch f.slot.translator.forward(pkt, f) {
+			case forwardSkip:
+				continue
+			case forwardStop:
+				return
+			}
 
-			if err := f.slot.local.WriteRTP(pkt); err != nil {
+			if err := f.writeRTP(pkt); err != nil {
 				return
 			}
 		}
@@ -474,28 +510,105 @@ func isH264RandomAccessPacket(payload []byte) bool {
 // o SSN do publisher é remapeado para continuar a sequência do slot, de modo
 // que o subscriber veja um stream contínuo mesmo quando o ocupante do slot
 // muda. O SSRC é sobrescrito pelo sender (não traduzimos).
+//
+// Cada slot aceita pacotes apenas do forwarder atual (begin/end), acompanha o
+// maior SSN escrito (não o último, evitando regressão com pacotes fora de
+// ordem) e descarta pacotes anteriores à fronteira atual (base/guarding).
 type ssnTranslator struct {
 	mu         sync.Mutex
-	lastSSN    uint16
+	current    *forwarder
+	lastSSN    uint16 // maior SSN já escrito no slot
 	hasWritten bool
-	owner      *Peer
+	resync     bool
 	offset     uint16
+
+	// base é o SSN traduzido do primeiro pacote depois da última fronteira.
+	// Enquanto guarding vale, pacotes que cairiam antes dele são descartados.
+	base     uint16
+	guarding bool
 }
 
-func (t *ssnTranslator) translate(pkt *rtp.Packet, owner *Peer) {
+// translatorGuardWindow limita por quantos SSNs depois da fronteira a checagem
+// de base vale. A comparação é circular (16 bits): sem limite, depois de 32768
+// pacotes os pacotes novos pareceriam "antes" da base.
+const translatorGuardWindow = 1 << 14
+
+// forwardResult diz ao forwarder o que fazer com o pacote traduzido.
+type forwardResult int
+
+const (
+	forwardWrite forwardResult = iota // escrever no slot
+	forwardSkip                       // de antes da fronteira atual: descartar
+	forwardStop                       // forwarder substituído: parar sem escrever
+)
+
+// begin passa o slot para fwd: só ele traduz pacotes daqui em diante.
+func (t *ssnTranslator) begin(fwd *forwarder) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.owner != owner {
-		t.owner = owner
+	t.current = fwd
+	t.resync = true
+}
+
+// end tira fwd do slot (slot liberado). Depois disso nenhum forwarder
+// traduz pacotes até o próximo begin.
+func (t *ssnTranslator) end(fwd *forwarder) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.current == fwd {
+		t.current = nil
+	}
+}
+
+// restart marca uma nova fronteira RTP do mesmo forwarder (keyframe depois de
+// espera, volta do mute, resync): o próximo pacote recalcula o offset para
+// continuar logo após o maior SSN do slot. Ignorado para um forwarder que já
+// não é o atual.
+func (t *ssnTranslator) restart(fwd *forwarder) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.current == fwd {
+		t.resync = true
+	}
+}
+
+// forward traduz o SSN de pkt se fwd ainda for o forwarder do slot e diz se
+// o pacote deve ser escrito, descartado (anterior à fronteira atual) ou se o
+// forwarder foi substituído e deve parar.
+func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.current != fwd {
+		return forwardStop
+	}
+	if t.resync {
+		t.resync = false
 		if !t.hasWritten {
 			// Slot novo: mantém o SSN do publisher (offset 0).
 			t.offset = 0
 		} else {
-			// Slot já estava enviando: continua do último SSN do slot.
+			// Slot já estava enviando: continua após o maior SSN do slot.
 			t.offset = (t.lastSSN + 1) - pkt.Header.SequenceNumber
 		}
+		t.base = pkt.Header.SequenceNumber + t.offset
+		t.guarding = true
 	}
-	pkt.Header.SequenceNumber += t.offset
-	t.lastSSN = pkt.Header.SequenceNumber
+
+	translated := pkt.Header.SequenceNumber + t.offset
+	if t.guarding {
+		ahead := int16(translated - t.base)
+		if ahead < 0 {
+			return forwardSkip
+		}
+		if int(ahead) > translatorGuardWindow {
+			t.guarding = false
+		}
+	}
+
+	pkt.Header.SequenceNumber = translated
+	if !t.hasWritten || int16(translated-t.lastSSN) > 0 {
+		t.lastSSN = translated
+	}
 	t.hasWritten = true
+	return forwardWrite
 }

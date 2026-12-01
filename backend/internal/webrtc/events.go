@@ -14,6 +14,7 @@ const (
 	EventTypeVoiceLeave          = "voice_leave"
 	EventTypeActiveSpeakerUpdate = "active_speaker_update"
 	EventTypeVoiceAudioRoutes    = "voice_audio_routes"
+	EventTypeVoiceVideoRoutes    = "voice_video_routes"
 )
 
 // Códigos de erro dos eventos de voz (evento `error` com `code`).
@@ -28,19 +29,25 @@ const (
 	CodeVoiceRoomClosed       = "voice-room-closed"
 )
 
-// VoiceError é o evento de erro de voz enviado ao cliente. O shape é
-// idêntico ao ErrorOutbound do websocket (type/message/code).
+// VoiceError é o evento de erro de voz enviado ao cliente. O shape estende o
+// ErrorOutbound do websocket (type/message/code) com ChannelID e PeerID nos
+// erros assíncronos de sinalização (que não respondem diretamente a um comando
+// do cliente e podem chegar depois de uma reconexão na mesma sala).
 type VoiceError struct {
-	Type    string `json:"type"`
-	Message string `json:"message"`
-	Code    string `json:"code,omitempty"`
+	Type      string `json:"type"`
+	Message   string `json:"message"`
+	Code      string `json:"code,omitempty"`
+	ChannelID string `json:"channel_id,omitempty"`
+	PeerID    string `json:"peer_id,omitempty"`
 }
 
 // VoiceJoined é o estado inicial enviado em unicast ao late joiner
-// (membros da sala + active speakers atuais).
+// (identidade do peer, codec de vídeo da sala, membros e active speakers).
 type VoiceJoined struct {
 	Type           string              `json:"type"`
 	ChannelID      string              `json:"channel_id"`
+	PeerID         string              `json:"peer_id"`
+	VideoCodec     string              `json:"video_codec"`
 	Members        []models.VoiceState `json:"members"`
 	ActiveSpeakers []string            `json:"active_speakers"`
 }
@@ -49,6 +56,7 @@ type VoiceJoined struct {
 type VoiceAnswer struct {
 	Type      string `json:"type"`
 	ChannelID string `json:"channel_id"`
+	PeerID    string `json:"peer_id"`
 	SDP       string `json:"sdp"`
 }
 
@@ -58,6 +66,7 @@ type VoiceAnswer struct {
 type VoiceOffer struct {
 	Type      string `json:"type"`
 	ChannelID string `json:"channel_id"`
+	PeerID    string `json:"peer_id"`
 	SDP       string `json:"sdp"`
 }
 
@@ -67,6 +76,7 @@ type VoiceOffer struct {
 type VoiceICECandidate struct {
 	Type          string  `json:"type"`
 	ChannelID     string  `json:"channel_id"`
+	PeerID        string  `json:"peer_id"`
 	Candidate     string  `json:"candidate"`
 	SDPMid        *string `json:"sdp_mid,omitempty"`
 	SDPMLineIndex *int    `json:"sdp_mline_index,omitempty"`
@@ -89,10 +99,14 @@ type VoiceStateUpdate struct {
 
 // VoiceLeave é a saída de um usuário da call (explícita, WS caiu, sessão
 // revogada ou sala destruída), distribuída aos leitores do canal de voz.
+// PeerID identifica o peer que saiu, para um cliente que saiu e reentrou em
+// seguida na mesma sala não confundir o voice_leave atrasado do peer anterior
+// com o da call atual.
 type VoiceLeave struct {
 	Type      string `json:"type"`
 	ChannelID string `json:"channel_id"`
 	UserID    string `json:"user_id"`
+	PeerID    string `json:"peer_id"`
 }
 
 // ActiveSpeakerUpdate é o top-K de active speakers da sala, distribuído aos
@@ -118,8 +132,48 @@ type VoiceAudioRoute struct {
 // rotas de áudio atualmente recebidas por sua PeerConnection. É enviado em
 // unicast apenas para a conexão dona do signaling sempre que a associação de
 // slots muda. Um snapshot vazio remove todas as associações anteriores.
+//
+// Revision cresce a cada snapshot do peer (um contador para áudio e vídeo).
+// Os snapshots são montados sob o lock do peer mas enviados depois de
+// soltá-lo, então dois deles podem chegar fora de ordem: o cliente ignora um
+// voice_audio_routes com revision menor que a do último voice_audio_routes
+// que aplicou, e o mesmo para voice_video_routes. A comparação é por tipo de
+// evento: um voice_video_routes com revision menor que a do último
+// voice_audio_routes é válido.
 type VoiceAudioRoutes struct {
 	Type      string            `json:"type"`
 	ChannelID string            `json:"channel_id"`
+	PeerID    string            `json:"peer_id"`
+	Revision  uint64            `json:"revision"`
 	Routes    []VoiceAudioRoute `json:"routes"`
+}
+
+// VoiceVideoRoute associa um slot de vídeo do SFU ao publisher e ao tipo de
+// mídia (câmera ou tela) que ele encaminha agora. TrackID é o ID da
+// TrackLocalStaticRTP ("papo-video-N"), o mesmo msid que o cliente vê.
+//
+// RTPRouteID é um identificador de época de atribuição (uint32 > 0), único
+// dentro desta PeerConnection e distinto dos SSRCs da sessão, carimbado como o
+// único CSRC RFC 3550 (CC=1, adaptação do mixer de troca de mídia da RFC 7667
+// §3.6.2) em cada pacote RTP encaminhado para essa atribuição. Diferente de um
+// CSRC estável por participante, o valor gira a cada reutilização do slot ou
+// troca de track do mesmo publisher, permitindo ao cliente descartar pacotes
+// atrasados da atribuição anterior e pacotes antecipados da próxima antes de
+// decodificar.
+type VoiceVideoRoute struct {
+	TrackID    string `json:"track_id"`
+	UserID     string `json:"user_id"`
+	Kind       string `json:"kind"` // "video" (câmera) | "screen"
+	RTPRouteID uint32 `json:"rtp_route_id"`
+}
+
+// VoiceVideoRoutes é o snapshot completo das rotas de vídeo recebidas pela
+// PeerConnection do subscriber, no mesmo formato de VoiceAudioRoutes. Um
+// snapshot vazio remove todas as rotas.
+type VoiceVideoRoutes struct {
+	Type      string            `json:"type"`
+	ChannelID string            `json:"channel_id"`
+	PeerID    string            `json:"peer_id"`
+	Revision  uint64            `json:"revision"`
+	Routes    []VoiceVideoRoute `json:"routes"`
 }
