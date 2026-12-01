@@ -811,6 +811,16 @@ func TestIncomingAudioStartsFanoutBeforeTopK(t *testing.T) {
 	}
 }
 
+// startedFanout cria um fanout já marcado como iniciado, sem readLoop. Testes
+// que usam TrackRemote vazia (sem receiver) só precisam das trocas de slot;
+// iniciar o readLoop real chamaria ReadRTP numa track vazia e derrubaria o
+// pacote com nil pointer dentro do pion.
+func startedFanout(track *webrtc.TrackRemote) *fanout {
+	f := newFanout(track)
+	f.startOnce.Do(func() {})
+	return f
+}
+
 func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	m := testManager(t, nil)
 	r := &Room{m: m, channelID: "ch", peers: make(map[string]*Peer), scores: make(map[string]float64), tickerStop: make(chan struct{})}
@@ -821,8 +831,8 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 
 	track1 := &webrtc.TrackRemote{}
 	track2 := &webrtc.TrackRemote{}
-	f1 := newFanout(track1)
-	f2 := newFanout(track2)
+	f1 := startedFanout(track1)
+	f2 := startedFanout(track2)
 
 	pub.mu.Lock()
 	pub.fanouts["audio"] = f1
