@@ -329,7 +329,7 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 	// Simula o cliente introduzindo um SSRC de entrada igual ao CSRC ativo do
 	// slot 0 (pubA). Só o slot 0 deve rotacionar; o slot 1 (pubB) permanece
 	// intacto.
-	updates, plis := sub.recordRemoteSSRCs(csrcA)
+	updates, plis := sub.replaceOfferSSRCs([]uint32{csrcA})
 	if len(updates) != 1 {
 		t.Fatalf("updates = %#v, esperado 1 voice_video_routes", updates)
 	}
@@ -354,6 +354,51 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 		t.Fatalf("SSRC remoto %#x não ficou reservado em remoteSSRCs", csrcA)
 	}
 	sub.mu.Unlock()
+}
+
+func TestOfferSSRCsBoundedAcrossRepeatedOffers(t *testing.T) {
+	// Ignora m-lines recvonly/inactive e limita um único offer a maxOfferSSRCs.
+	var sb strings.Builder
+	sb.WriteString("v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n")
+	sb.WriteString("m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\n")
+	sb.WriteString("a=ssrc:999999 cname:ignored\r\n")
+	sb.WriteString("m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\na=sendonly\r\n")
+	for i := uint32(1); i <= maxOfferSSRCs+40; i++ {
+		fmt.Fprintf(&sb, "a=ssrc:%d cname:pub\r\n", i)
+	}
+
+	parsed := collectOfferSSRCs(sb.String())
+	if len(parsed) != maxOfferSSRCs {
+		t.Fatalf("len(collectOfferSSRCs) = %d, esperado teto %d", len(parsed), maxOfferSSRCs)
+	}
+	for _, id := range parsed {
+		if id == 999999 {
+			t.Fatal("collectOfferSSRCs incluiu SSRC de m-line recvonly")
+		}
+	}
+
+	// Offers repetidos com SSRCs arbitrários substituem o conjunto sem crescer.
+	m := testManager(t, nil)
+	room := &Room{m: m, channelID: "voice-channel"}
+	p := newPeer(m, room, "sub", "sub-client")
+	defer p.close()
+
+	for round := uint32(0); round < 200; round++ {
+		base := round*1000 + 1
+		p.replaceOfferSSRCs([]uint32{base, base + 1, base + 2})
+	}
+	p.mu.Lock()
+	gotLen := len(p.remoteSSRCs)
+	hasLatest := p.usesSSRCLocked(199*1000 + 1)
+	hasStale := p.usesSSRCLocked(1)
+	p.mu.Unlock()
+
+	if gotLen != 3 {
+		t.Fatalf("len(remoteSSRCs) após 200 offers = %d, esperado 3", gotLen)
+	}
+	if !hasLatest || hasStale {
+		t.Fatalf("estado de remoteSSRCs inesperado: hasLatest=%v hasStale=%v", hasLatest, hasStale)
+	}
 }
 
 // dropSeqOnceInterceptor descarta exatamente a primeira transmissão de um SSN

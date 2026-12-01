@@ -243,8 +243,9 @@ func (p *Peer) ownsClient(clientID string) bool {
 }
 
 // sendToOwner envia um evento unicast à conexão dona do signaling deste peer.
-// Peers já encerrados nunca enviam eventos unicast. O envio ocorre com p.mu
-// solto, respeitando a disciplina de lock.
+// A supressão para peers já encerrados é best-effort (não atômica), pois
+// SendToClient ocorre com p.mu solto; peer_id continua sendo a barreira
+// autoritativa contra eventos atrasados de uma call anterior.
 func (p *Peer) sendToOwner(event any) {
 	if p.m.signaler.SendToClient == nil {
 		return
@@ -390,13 +391,13 @@ func (p *Peer) handleOffer(
 		collisionPLIs                            []pliTarget
 	)
 	if firstOffer {
-		p.recordRemoteSSRCs(offerSSRCs...)
+		p.replaceOfferSSRCs(offerSSRCs)
 		videoSlots, audioSlots, screenAudioSlots, err = p.allocateSlots(pc)
 		if err != nil {
 			return err
 		}
 	} else {
-		collisionUpdates, collisionPLIs = p.recordRemoteSSRCs(offerSSRCs...)
+		collisionUpdates, collisionPLIs = p.replaceOfferSSRCs(offerSSRCs)
 	}
 
 	if cameraStopped {
@@ -554,7 +555,7 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 	}
 	p.mu.Unlock()
 
-	if collisionUpdates, collisionPLIs := p.recordRemoteSSRCs(trackSSRC); len(collisionUpdates) > 0 {
+	if collisionUpdates, collisionPLIs := p.rotateCollidingVideoSlots(trackSSRC); len(collisionUpdates) > 0 {
 		p.sendRouteUpdates(collisionUpdates)
 		for _, target := range collisionPLIs {
 			sendPLIBurst(target.owner.PC(), target.track)
@@ -1046,40 +1047,86 @@ func sameAudioRoutes(a, b []VoiceAudioRoute) bool {
 	return true
 }
 
+const maxOfferSSRCs = 64
+
 type pliTarget struct {
 	owner *Peer
 	track *webrtc.TrackRemote
 }
 
-// collectOfferSSRCs extrai todos os SSRCs anunciados em linhas a=ssrc:<id> de
-// um offer SDP do cliente, permitindo evitar colisões com o namespace CSRC da
-// sessão BUNDLE antes mesmo de OnTrack disparar.
+// collectOfferSSRCs extrai até maxOfferSSRCs valores únicos de a=ssrc:<id>
+// das m-lines publicadoras (sendonly/sendrecv) de um offer SDP do cliente,
+// evitando colisões com o namespace CSRC da sessão BUNDLE antes de OnTrack
+// sem permitir que offers repetidos inflem o estado do peer.
 func collectOfferSSRCs(raw string) []uint32 {
 	var desc sdp.SessionDescription
 	if err := desc.UnmarshalString(normalizeSDP(raw)); err != nil {
 		return nil
 	}
+	seen := make(map[uint32]struct{})
 	var out []uint32
 	for _, media := range desc.MediaDescriptions {
+		if !mediaPublishes(media) {
+			continue
+		}
 		for _, attr := range media.Attributes {
 			if attr.Key != "ssrc" {
 				continue
 			}
 			head, _, _ := strings.Cut(attr.Value, " ")
-			if v, err := strconv.ParseUint(head, 10, 32); err == nil && v != 0 {
-				out = append(out, uint32(v))
+			v, err := strconv.ParseUint(head, 10, 32)
+			if err != nil || v == 0 {
+				continue
+			}
+			id := uint32(v)
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+			if len(out) >= maxOfferSSRCs {
+				return out
 			}
 		}
 	}
 	return out
 }
 
-// recordRemoteSSRCs registra SSRCs remotos anunciados ou recebidos nesta
-// PeerConnection. Se algum SSRC recém-introduzido colidir com o CSRC ativo de
-// um slot de vídeo de saída, rotaciona imediatamente esse slot para um novo
-// CSRC disjunto e devolve os snapshots de rota e alvos de PLI resultantes
-// (sem segurar p.mu ao chamar o publisher).
-func (p *Peer) recordRemoteSSRCs(ssrcs ...uint32) ([]any, []pliTarget) {
+// replaceOfferSSRCs substitui o conjunto limitado de SSRCs declarados pelo
+// offer atual do peer (no máximo maxOfferSSRCs entradas) e rotaciona qualquer
+// slot de vídeo de saída cujo CSRC ativo colida com os SSRCs recém-anunciados.
+func (p *Peer) replaceOfferSSRCs(ssrcs []uint32) ([]any, []pliTarget) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil
+	}
+	if len(ssrcs) == 0 {
+		p.remoteSSRCs = nil
+		return nil, nil
+	}
+	limit := len(ssrcs)
+	if limit > maxOfferSSRCs {
+		limit = maxOfferSSRCs
+	}
+	next := make(map[uint32]struct{}, limit)
+	for _, ssrc := range ssrcs {
+		if ssrc == 0 {
+			continue
+		}
+		next[ssrc] = struct{}{}
+		if len(next) >= maxOfferSSRCs {
+			break
+		}
+	}
+	p.remoteSSRCs = next
+	return p.rotateCollidingVideoSlotsLocked(ssrcs)
+}
+
+// rotateCollidingVideoSlots verifica se algum SSRC recém-recebido (ex.: via
+// OnTrack) colide com o CSRC ativo de um slot de vídeo de saída e rotaciona
+// apenas os slots afetados.
+func (p *Peer) rotateCollidingVideoSlots(ssrcs ...uint32) ([]any, []pliTarget) {
 	if len(ssrcs) == 0 {
 		return nil, nil
 	}
@@ -1088,15 +1135,15 @@ func (p *Peer) recordRemoteSSRCs(ssrcs ...uint32) ([]any, []pliTarget) {
 	if p.closed {
 		return nil, nil
 	}
-	if p.remoteSSRCs == nil {
-		p.remoteSSRCs = make(map[uint32]struct{})
-	}
+	return p.rotateCollidingVideoSlotsLocked(ssrcs)
+}
+
+func (p *Peer) rotateCollidingVideoSlotsLocked(ssrcs []uint32) ([]any, []pliTarget) {
 	var colliding map[uint32]struct{}
 	for _, ssrc := range ssrcs {
 		if ssrc == 0 {
 			continue
 		}
-		p.remoteSSRCs[ssrc] = struct{}{}
 		for _, s := range p.videoSlots {
 			if s != nil && s.owner != nil && s.fwd != nil && s.fwd.routeID == ssrc {
 				if colliding == nil {
@@ -1141,8 +1188,18 @@ func (p *Peer) nextVideoRouteCSRCLocked() uint32 {
 	return 0
 }
 
+func remoteTrackSSRC(track *webrtc.TrackRemote) uint32 {
+	if track == nil {
+		return 0
+	}
+	return uint32(track.SSRC())
+}
+
 func (p *Peer) usesSSRCLocked(id uint32) bool {
-	if id == p.audioSSRC {
+	if id == p.audioSSRC ||
+		id == remoteTrackSSRC(p.videoTrack) ||
+		id == remoteTrackSSRC(p.screenTrack) ||
+		id == remoteTrackSSRC(p.screenAudioTrack) {
 		return true
 	}
 	if _, ok := p.remoteSSRCs[id]; ok {
