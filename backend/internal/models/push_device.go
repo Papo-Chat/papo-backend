@@ -21,11 +21,20 @@ type PushDevice struct {
 // PushJobPayload é o payload gravado em push_outbox.payload (JSONB).
 // Contém apenas o mínimo necessário para o papo-push construir a mensagem
 // de push (título, corpo e IDs para o app abrir a conversa).
+//
+// AuthorID, WebhookID e AuthorAvatarURL identificam quem escreveu, para o app
+// mostrar a imagem do autor sem abrir a conta: AuthorID numa mensagem de
+// usuário; WebhookID e o avatar_url do autor externo (quando há) numa
+// mensagem de webhook. São tirados da própria mensagem, então valem para
+// qualquer webhook. Nunca levam o conteúdo da imagem.
 type PushJobPayload struct {
-	Type           string  `json:"type"`
-	NotificationID *string `json:"notification_id,omitempty"`
-	MessageID      string  `json:"message_id"`
-	ChannelID      string  `json:"channel_id"`
-	Author         string  `json:"author"`
-	Preview        string  `json:"preview"`
+	Type            string  `json:"type"`
+	NotificationID  *string `json:"notification_id,omitempty"`
+	MessageID       string  `json:"message_id"`
+	ChannelID       string  `json:"channel_id"`
+	Author          string  `json:"author"`
+	Preview         string  `json:"preview"`
+	AuthorID        string  `json:"author_id,omitempty"`
+	WebhookID       string  `json:"webhook_id,omitempty"`
+	AuthorAvatarURL string  `json:"author_avatar_url,omitempty"`
 }

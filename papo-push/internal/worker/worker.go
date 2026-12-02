@@ -275,6 +275,16 @@ func buildMessage(payload models.PushJobPayload, preview string) delivery.Messag
 	if payload.NotificationID != nil {
 		data["notification_id"] = *payload.NotificationID
 	}
+	// Quem escreveu, só quando o backend mandou (jobs antigos não têm).
+	for key, value := range map[string]string{
+		"author_id":         payload.AuthorID,
+		"webhook_id":        payload.WebhookID,
+		"author_avatar_url": payload.AuthorAvatarURL,
+	} {
+		if value != "" {
+			data[key] = value
+		}
+	}
 	return delivery.Message{
 		Title: title,
 		Body:  body,

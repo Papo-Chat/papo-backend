@@ -12,4 +12,9 @@ type PushJobPayload struct {
 	ChannelID      string  `json:"channel_id"`
 	Author         string  `json:"author"`
 	Preview        string  `json:"preview"`
+	// Quem escreveu, para o app buscar a imagem pública do autor: o usuário,
+	// ou o webhook e o avatar_url do autor externo. Vazios em jobs antigos.
+	AuthorID        string `json:"author_id,omitempty"`
+	WebhookID       string `json:"webhook_id,omitempty"`
+	AuthorAvatarURL string `json:"author_avatar_url,omitempty"`
 }

@@ -85,15 +85,25 @@ func truncateNotificationContent(content string) string {
 
 // buildPushJobPayload serializa o payload mínimo gravado em push_outbox.payload
 // (JSONB). O papo-push usa `author` como título e `preview` (truncado) para
-// montar o corpo conforme PUSH_PREVIEW (full/generic/hidden).
-func buildPushJobPayload(notificationID *string, messageID, channelID, author string, content string) string {
+// montar o corpo conforme PUSH_PREVIEW (full/generic/hidden). Quem escreveu vai
+// pelos ids de [message]: o usuário, ou o webhook e o avatar_url do autor
+// externo, para o app buscar a imagem pública do autor.
+func buildPushJobPayload(notificationID *string, message models.Message, author string, content string) string {
 	payload := models.PushJobPayload{
 		Type:           "message",
 		NotificationID: notificationID,
-		MessageID:      messageID,
-		ChannelID:      channelID,
+		MessageID:      message.ID,
+		ChannelID:      message.ChannelID,
 		Author:         author,
 		Preview:        truncateNotificationContent(content),
+	}
+	if message.WebhookID != nil && *message.WebhookID != "" {
+		payload.WebhookID = *message.WebhookID
+		if message.ExternalAuthor != nil {
+			payload.AuthorAvatarURL = message.ExternalAuthor.AvatarURL
+		}
+	} else if message.AuthorID != nil {
+		payload.AuthorID = *message.AuthorID
 	}
 
 	b, err := json.Marshal(payload)
@@ -422,7 +432,7 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 			if cfg.UseFCMRelay {
 				notificationID = &notification.ID
 
-				payload := buildPushJobPayload(notificationID, message.ID, message.ChannelID, authorUsername, pushContent)
+				payload := buildPushJobPayload(notificationID, message, authorUsername, pushContent)
 				if err := storage.CreatePushJobInTx(tx, ctx, candidate.UserID, notificationID, payload); err != nil {
 					utils.Errorf("request_id=%s notificações: falha ao gravar o job de push do usuário %s: %v",
 						requestID, candidate.UserID, err)
@@ -447,7 +457,7 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 
 			if cfg.UseFCMRelay {
 				notificationID = &ephemeralID
-				payload := buildPushJobPayload(notificationID, message.ID, message.ChannelID, authorUsername, pushContent)
+				payload := buildPushJobPayload(notificationID, message, authorUsername, pushContent)
 				if err := storage.CreatePushJob(ctx, candidate.UserID, notificationID, payload); err != nil {
 					utils.Errorf("request_id=%s notificações: falha ao gravar o job de push do usuário %s: %v",
 						requestID, candidate.UserID, err)

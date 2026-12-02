@@ -12,7 +12,10 @@ type Message struct {
 	Body  string
 	// Data são os dados enviados ao app (IDs para abrir a conversa). Chave
 	// "notification_id" é incluída apenas quando existe (eventos efêmeros
-	// não têm row de notificação).
+	// não têm row de notificação). "author_id" (mensagem de usuário) ou
+	// "webhook_id" e "author_avatar_url" (mensagem de webhook) dizem quem
+	// escreveu, para o app buscar a imagem pública do autor; só vão quando o
+	// job os tem.
 	Data map[string]string
 	// Tag marca a notificação no aparelho com a conversa e a mensagem
 	// ("papo:<channel_id>:<message_id>"), para o app achar e tirar as
