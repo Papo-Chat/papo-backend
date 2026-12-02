@@ -304,19 +304,28 @@ type fanout struct {
 	done      chan struct{}
 	startOnce sync.Once
 	closeOnce sync.Once
+
+	// Confirmação de uma republicação (ver Peer.armRepublish): o sequence
+	// number mais novo que o reader já leu (-1 antes do primeiro) e o pedido
+	// armado, se houver.
+	newestSeq atomic.Int32
+	republish atomic.Pointer[republishConfirmation]
 }
 
 func newFanout(track *webrtc.TrackRemote) *fanout {
-	return &fanout{
+	f := &fanout{
 		track: track,
 		subs:  make(map[*forwarder]struct{}),
 		done:  make(chan struct{}),
 	}
+	f.newestSeq.Store(-1)
+	return f
 }
 
 // start inicia o reader único da track uma única vez. Para áudio ele começa
 // imediatamente; para vídeo/screen apenas depois que o primeiro forwarder já
-// foi inscrito, evitando perder o keyframe inicial.
+// foi inscrito, evitando perder o keyframe inicial, ou quando a publicação
+// para (ver republish.go).
 func (f *fanout) start() {
 	f.startOnce.Do(func() {
 		go f.readLoop()
@@ -377,6 +386,7 @@ func (f *fanout) readLoop() {
 		if err != nil {
 			return
 		}
+		f.noteRead(pkt.SequenceNumber)
 		f.distribute(pkt)
 	}
 }

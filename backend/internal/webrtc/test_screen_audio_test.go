@@ -417,6 +417,13 @@ func (c *voiceTestClient) waitEvent(what string, match func(any) bool) any {
 // dentro do SDP; os do servidor chegam por voice_ice_candidate).
 func (c *voiceTestClient) negotiate() string {
 	c.t.Helper()
+	return c.negotiateOffering(func(sdp string) string { return sdp })
+}
+
+// negotiateOffering é negotiate com o servidor recebendo mutate(oferta), como
+// a oferta de um cliente que se comporta de outro jeito.
+func (c *voiceTestClient) negotiateOffering(mutate func(string) string) string {
+	c.t.Helper()
 
 	offer, err := c.pc.CreateOffer(nil)
 	if err != nil {
@@ -432,7 +439,7 @@ func (c *voiceTestClient) negotiate() string {
 		c.t.Fatalf("%s: ICE gathering não terminou", c.userID)
 	}
 
-	if err := c.m.ClientOffer(c.channel, c.userID, c.clientID, c.pc.LocalDescription().SDP); err != nil {
+	if err := c.m.ClientOffer(c.channel, c.userID, c.clientID, mutate(c.pc.LocalDescription().SDP)); err != nil {
 		c.t.Fatalf("%s: ClientOffer: %v", c.userID, err)
 	}
 
