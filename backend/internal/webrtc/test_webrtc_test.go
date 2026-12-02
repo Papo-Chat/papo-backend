@@ -41,7 +41,6 @@ func testManager(t *testing.T, cfg *config.Config) *Manager {
 	}
 }
 
-
 func TestSFUIceServersExcludeTURN(t *testing.T) {
 	m := testManager(t, &config.Config{
 		STUNURLs: []string{"stun:stun.l.google.com:19302"},
@@ -85,62 +84,123 @@ func TestVideoKeyframeDetection(t *testing.T) {
 
 func TestSSNTranslator(t *testing.T) {
 	tr := &ssnTranslator{}
-	ownerA := &Peer{}
-	ownerB := &Peer{}
+	fwdA := &forwarder{}
+	fwdB := &forwarder{}
 
-	// slot novo (ownerA): mantém o SSN do publisher (offset 0)
-	pkt := &rtp.Packet{
-		Header: rtp.Header{
-			SequenceNumber: 100,
-		},
+	forward := func(fwd *forwarder, seq uint16) (uint16, forwardResult) {
+		pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: seq}}
+		result := tr.forward(pkt, fwd)
+		return pkt.Header.SequenceNumber, result
 	}
 
-	tr.translate(pkt, ownerA)
-
-	if pkt.Header.SequenceNumber != 100 {
-		t.Fatalf(
-			"primeiro pacote: SSN = %d, esperado 100",
-			pkt.Header.SequenceNumber,
-		)
+	// slot novo (A): mantém o SSN do publisher (offset 0)
+	tr.begin(fwdA)
+	if got, _ := forward(fwdA, 100); got != 100 {
+		t.Fatalf("primeiro pacote: SSN = %d, esperado 100", got)
+	}
+	if got, _ := forward(fwdA, 101); got != 101 {
+		t.Fatalf("mesmo forwarder: SSN = %d, esperado 101", got)
 	}
 
-	// mesmo owner: sequência continua
-	pkt = &rtp.Packet{Header: rtp.Header{SequenceNumber: 101}}
-	tr.translate(pkt, ownerA)
-	if pkt.Header.SequenceNumber != 101 {
-		t.Fatalf("mesmo owner: SSN = %d, esperado 101", pkt.Header.SequenceNumber)
+	// troca de ocupante (B): continua do último SSN do slot (101 → 102)
+	tr.begin(fwdB)
+	if got, _ := forward(fwdB, 50); got != 102 {
+		t.Fatalf("troca de ocupante: SSN = %d, esperado 102", got)
+	}
+	if got, _ := forward(fwdB, 51); got != 103 {
+		t.Fatalf("mesmo forwarder (B): SSN = %d, esperado 103", got)
 	}
 
-	// troca de owner (ownerB): continua do último SSN do slot (101 → 102)
-	pkt = &rtp.Packet{Header: rtp.Header{SequenceNumber: 50}}
-	tr.translate(pkt, ownerB)
-	if pkt.Header.SequenceNumber != 102 {
-		t.Fatalf("troca de owner: SSN = %d, esperado 102", pkt.Header.SequenceNumber)
+	// mesmo forwarder, nova fronteira RTP: continua do último SSN do slot
+	tr.restart(fwdB)
+	if got, _ := forward(fwdB, 500); got != 104 {
+		t.Fatalf("restart: SSN = %d, esperado 104", got)
+	}
+}
+
+// TestReplacedForwarderCannotWrite garante que o forwarder substituído de um
+// slot não traduz mais pacotes depois da troca de ocupante, e que um pacote
+// já traduzido antes da troca mantém SSN anterior ao do novo ocupante.
+func TestReplacedForwarderCannotWrite(t *testing.T) {
+	tr := &ssnTranslator{}
+	old := &forwarder{}
+	next := &forwarder{}
+
+	tr.begin(old)
+	tr.forward(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10}}, old)
+
+	inFlight := &rtp.Packet{Header: rtp.Header{SequenceNumber: 11}}
+	if tr.forward(inFlight, old) != forwardWrite {
+		t.Fatal("pacote do ocupante atual foi recusado")
 	}
 
-	// mesmo owner (ownerB): continua (51 → 103)
-	pkt = &rtp.Packet{Header: rtp.Header{SequenceNumber: 51}}
-	tr.translate(pkt, ownerB)
-	if pkt.Header.SequenceNumber != 103 {
-		t.Fatalf("mesmo owner (B): SSN = %d, esperado 103", pkt.Header.SequenceNumber)
+	tr.begin(next)
+
+	late := &rtp.Packet{Header: rtp.Header{SequenceNumber: 12}}
+	if tr.forward(late, old) != forwardStop {
+		t.Fatal("forwarder substituído conseguiu escrever no slot")
+	}
+	tr.restart(old) // não pode recalcular o offset do forwarder novo
+
+	pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: 9000}}
+	if tr.forward(pkt, next) != forwardWrite || pkt.Header.SequenceNumber != 12 {
+		t.Fatalf("primeiro pacote do novo ocupante: SSN = %d, esperado 12", pkt.Header.SequenceNumber)
+	}
+	if int16(inFlight.Header.SequenceNumber-pkt.Header.SequenceNumber) >= 0 {
+		t.Fatalf("pacote em voo do ocupante antigo tem SSN %d, não anterior ao novo ocupante %d",
+			inFlight.Header.SequenceNumber, pkt.Header.SequenceNumber)
 	}
 
-	// Mesmo owner, mas nova fronteira RTP.
-	tr.resetSource()
+	tr.end(next)
+	if tr.forward(&rtp.Packet{}, next) != forwardStop {
+		t.Fatal("slot liberado ainda aceitou pacote")
+	}
+}
 
-	pkt = &rtp.Packet{
-		Header: rtp.Header{
-			SequenceNumber: 500,
-		},
+// TestTranslatorDropsPacketsFromBeforeBoundary garante que um pacote que
+// chega atrasado de antes da fronteira (o pion não reordena) é descartado em
+// vez de repetir um SSN já emitido pelo ocupante anterior.
+func TestTranslatorDropsPacketsFromBeforeBoundary(t *testing.T) {
+	tr := &ssnTranslator{}
+	old := &forwarder{}
+	next := &forwarder{}
+
+	tr.begin(old)
+	tr.forward(&rtp.Packet{Header: rtp.Header{SequenceNumber: 10}}, old)
+	tr.begin(next)
+
+	keyframe := &rtp.Packet{Header: rtp.Header{SequenceNumber: 500}}
+	if tr.forward(keyframe, next) != forwardWrite || keyframe.Header.SequenceNumber != 11 {
+		t.Fatalf("keyframe: SSN = %d, esperado 11", keyframe.Header.SequenceNumber)
 	}
 
-	tr.translate(pkt, ownerB)
+	lateBeforeKeyframe := &rtp.Packet{Header: rtp.Header{SequenceNumber: 499}}
+	if tr.forward(lateBeforeKeyframe, next) != forwardSkip {
+		t.Fatalf("pacote de antes da fronteira foi escrito com SSN %d", lateBeforeKeyframe.Header.SequenceNumber)
+	}
 
-	if pkt.Header.SequenceNumber != 104 {
-		t.Fatalf(
-			"resetSource: SSN = %d, esperado 104",
-			pkt.Header.SequenceNumber,
-		)
+	after := &rtp.Packet{Header: rtp.Header{SequenceNumber: 501}}
+	if tr.forward(after, next) != forwardWrite || after.Header.SequenceNumber != 12 {
+		t.Fatalf("pacote seguinte: SSN = %d, esperado 12", after.Header.SequenceNumber)
+	}
+}
+
+// TestTranslatorContinuesAfterHighestSSN garante que, com pacotes fora de
+// ordem, o próximo ocupante continua depois do MAIOR SSN já escrito.
+func TestTranslatorContinuesAfterHighestSSN(t *testing.T) {
+	tr := &ssnTranslator{}
+	old := &forwarder{}
+	next := &forwarder{}
+
+	tr.begin(old)
+	for _, seq := range []uint16{100, 102, 101} {
+		tr.forward(&rtp.Packet{Header: rtp.Header{SequenceNumber: seq}}, old)
+	}
+
+	tr.begin(next)
+	pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: 1}}
+	if tr.forward(pkt, next) != forwardWrite || pkt.Header.SequenceNumber != 103 {
+		t.Fatalf("SSN = %d, esperado 103 (depois do maior SSN escrito)", pkt.Header.SequenceNumber)
 	}
 }
 
@@ -1142,7 +1202,6 @@ func TestPeerConnectionWithICEUDPMux(t *testing.T) {
 	connectPCs(t, clientPC, serverPC)
 }
 
-
 func TestReleaseAllFromPublishesAudioRoutes(t *testing.T) {
 	events := make(chan any, 1)
 	m := testManager(t, &config.Config{VoiceAudioSlots: 1})
@@ -1203,7 +1262,6 @@ func TestReleaseAllFromPublishesAudioRoutes(t *testing.T) {
 	}
 }
 
-
 func TestSetMutedEvictsActiveSpeakerImmediately(t *testing.T) {
 	events := make(chan any, 4)
 	m := testManager(t, &config.Config{VoiceAudioSlots: 2})
@@ -1256,5 +1314,322 @@ func TestSetMutedEvictsActiveSpeakerImmediately(t *testing.T) {
 	}
 	if !gotActive {
 		t.Fatal("active_speaker_update sem o usuário mutado não foi enviado")
+	}
+}
+
+// --- peer_id e envios depois do close ---
+
+// TestPeerIDIdentifiesEachJoin garante que cada voice_join aceito cria um peer
+// com um peer_id novo, devolvido no voice_joined junto com o video_codec da
+// sala. Sair e entrar de novo pela mesma conexão gera outro id.
+func TestPeerIDIdentifiesEachJoin(t *testing.T) {
+	cfg := &config.Config{
+		VoiceVideoCodec:         "vp8",
+		VoiceVideoSlots:         2,
+		VoiceAudioSlots:         2,
+		VoiceMaxRoomPeers:       10,
+		VoiceMaxRoomsPerUser:    1,
+		VoiceSignalRateLimit:    100,
+		VoiceSignalRateBurst:    100,
+		VoiceSubscribeRateLimit: 100,
+		VoiceSubscribeRateBurst: 100,
+		VoiceRoomCleanupGrace:   time.Hour,
+	}
+	joined := make(chan VoiceJoined, 2)
+	m := testManager(t, cfg)
+	m.signaler.SendToClient = func(clientID string, event any) {
+		if event, ok := event.(VoiceJoined); ok {
+			joined <- event
+		}
+	}
+	defer m.Shutdown()
+
+	if err := m.Join("ch", "u", "conn"); err != nil {
+		t.Fatalf("primeiro Join: %v", err)
+	}
+	first := <-joined
+	if first.PeerID == "" {
+		t.Fatal("voice_joined sem peer_id")
+	}
+	if first.VideoCodec != "vp8" {
+		t.Fatalf("voice_joined video_codec = %q, esperado o da sala (vp8)", first.VideoCodec)
+	}
+	if got := m.getRoom("ch").peer("u").id; got != first.PeerID {
+		t.Fatalf("peer_id do voice_joined = %q, esperado o do peer (%q)", first.PeerID, got)
+	}
+
+	if err := m.Leave("ch", "u", "conn"); err != nil {
+		t.Fatalf("Leave: %v", err)
+	}
+	if err := m.Join("ch", "u", "conn"); err != nil {
+		t.Fatalf("segundo Join: %v", err)
+	}
+	second := <-joined
+	if second.PeerID == "" || second.PeerID == first.PeerID {
+		t.Fatalf("rejoin reutilizou o peer_id: %q e %q", first.PeerID, second.PeerID)
+	}
+}
+
+// TestAsyncErrorCarriesChannelAndPeer garante que um erro do worker de
+// renegociação leva o canal e o peer_id.
+func TestAsyncErrorCarriesChannelAndPeer(t *testing.T) {
+	events := make(chan any, 1)
+	m := testManager(t, nil)
+	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
+
+	room := &Room{m: m, channelID: "voice-channel"}
+	peer := newPeer(m, room, "user", "conn")
+	defer peer.close()
+
+	if err := peer.enqueue(func() error { return ErrVoiceInvalidSDP }); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	select {
+	case raw := <-events:
+		event, ok := raw.(VoiceError)
+		if !ok {
+			t.Fatalf("evento = %T, esperado VoiceError", raw)
+		}
+		if event.ChannelID != "voice-channel" || event.PeerID != peer.id {
+			t.Fatalf("erro sem identificação da call: %#v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("erro do worker não foi enviado")
+	}
+}
+
+// TestClosedPeerSendsNothing garante que um peer fechado não envia mais nada
+// à conexão (evitando que snapshots atrasados contaminem uma call nova).
+func TestClosedPeerSendsNothing(t *testing.T) {
+	events := make(chan any, 4)
+	m := testManager(t, &config.Config{VoiceAudioSlots: 1})
+	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
+
+	room := &Room{m: m, channelID: "voice-channel"}
+	pub := &Peer{userID: "publisher-user"}
+	sub := newPeer(m, room, "subscriber-user", "subscriber-client")
+	sub.audioSlots = []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0"), owner: pub, kind: "audio"}}
+
+	sub.close()
+
+	sub.releaseAllFrom(pub)
+	sub.sendError(ErrVoiceInvalidSDP)
+	sub.sendToOwner(VoiceAnswer{Type: EventTypeVoiceAnswer})
+
+	select {
+	case event := <-events:
+		t.Fatalf("peer fechado enviou %#v", event)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func mustAudioTrack(t *testing.T, id string) *webrtc.TrackLocalStaticRTP {
+	t.Helper()
+	opus := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}
+	track, err := webrtc.NewTrackLocalStaticRTP(opus, id, "papo-audio")
+	if err != nil {
+		t.Fatalf("NewTrackLocalStaticRTP: %v", err)
+	}
+	return track
+}
+
+func mustVideoTrack(t *testing.T, id string) *webrtc.TrackLocalStaticRTP {
+	t.Helper()
+	vp8 := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}
+	track, err := webrtc.NewTrackLocalStaticRTP(vp8, id, "papo-video")
+	if err != nil {
+		t.Fatalf("NewTrackLocalStaticRTP: %v", err)
+	}
+	return track
+}
+
+// startedFanout cria um fanout já marcado como iniciado, sem readLoop, para
+// testes de troca de slot que usam TrackRemote sintética.
+func startedFanout(track *webrtc.TrackRemote) *fanout {
+	f := newFanout(track)
+	f.startOnce.Do(func() {})
+	return f
+}
+
+// cameraPublisher monta um peer publicando câmera (track remota sintética)
+// para testes de atribuição de slot de vídeo.
+func cameraPublisher(t *testing.T, m *Manager, room *Room, userID string) *Peer {
+	t.Helper()
+	track := &webrtc.TrackRemote{}
+
+	pub := newPeer(m, room, userID, userID+"-client")
+	pub.mu.Lock()
+	pub.videoTrack = track
+	pub.videoMID = "1"
+	pub.activeMidRole["1"] = roleCamera
+	pub.fanouts["video"] = startedFanout(track)
+	pub.mu.Unlock()
+	return pub
+}
+
+// TestVideoRoutesFollowSlotAssignments garante que cada mudança de slot de
+// vídeo gera um voice_video_routes autoritativo com rtp_route_id (CSRC)
+// distinto por época de atribuição e revisions crescentes.
+func TestVideoRoutesFollowSlotAssignments(t *testing.T) {
+	events := make(chan any, 8)
+	m := testManager(t, nil)
+	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
+
+	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	sub := newPeer(m, room, "sub", "sub-client")
+	defer sub.close()
+	sub.videoSlots = []*slot{
+		{peer: sub, local: mustVideoTrack(t, "papo-video-0")},
+		{peer: sub, local: mustVideoTrack(t, "papo-video-1")},
+	}
+
+	pubA := cameraPublisher(t, m, room, "user-a")
+	pubC := cameraPublisher(t, m, room, "user-c")
+	defer pubA.close()
+	defer pubC.close()
+
+	next := func() VoiceVideoRoutes {
+		t.Helper()
+		for {
+			select {
+			case raw := <-events:
+				if event, ok := raw.(VoiceVideoRoutes); ok {
+					return event
+				}
+			case <-time.After(time.Second):
+				t.Fatal("voice_video_routes não foi enviado")
+			}
+		}
+	}
+
+	if err := sub.assignSlot(pubA, "video"); err != nil {
+		t.Fatalf("assign A: %v", err)
+	}
+	first := next()
+	if first.PeerID != sub.id || len(first.Routes) != 1 {
+		t.Fatalf("snapshot após A = %#v", first)
+	}
+	routeA := first.Routes[0]
+	if routeA.TrackID != "papo-video-0" || routeA.UserID != "user-a" || routeA.Kind != "video" || routeA.RTPRouteID == 0 {
+		t.Fatalf("rota de A = %#v", routeA)
+	}
+
+	sub.releaseAllFrom(pubA)
+	if released := next(); len(released.Routes) != 0 || released.Revision <= first.Revision {
+		t.Fatalf("snapshot após saída de A = %#v", released)
+	}
+
+	if err := sub.assignSlot(pubC, "video"); err != nil {
+		t.Fatalf("assign C: %v", err)
+	}
+	reused := next()
+	if len(reused.Routes) != 1 {
+		t.Fatalf("snapshot após C = %#v", reused)
+	}
+	routeC := reused.Routes[0]
+	if routeC.TrackID != "papo-video-0" || routeC.UserID != "user-c" || routeC.Kind != "video" {
+		t.Fatalf("slot reutilizado = %#v, esperado papo-video-0 com user-c", routeC)
+	}
+	if routeC.RTPRouteID == 0 || routeC.RTPRouteID == routeA.RTPRouteID {
+		t.Fatalf("rtp_route_id reutilizado = %#x, esperado diferente de A (%#x)", routeC.RTPRouteID, routeA.RTPRouteID)
+	}
+}
+
+// TestRoomClosedErrorCarriesChannel garante que voice-room-closed leva o
+// channel_id para permitir atribuição correta no cliente.
+func TestRoomClosedErrorCarriesChannel(t *testing.T) {
+	cfg := &config.Config{
+		VoiceVideoCodec:         "vp8",
+		VoiceVideoSlots:         2,
+		VoiceAudioSlots:         2,
+		VoiceMaxRoomPeers:       10,
+		VoiceMaxRoomsPerUser:    1,
+		VoiceSignalRateLimit:    100,
+		VoiceSignalRateBurst:    100,
+		VoiceSubscribeRateLimit: 100,
+		VoiceSubscribeRateBurst: 100,
+		VoiceRoomCleanupGrace:   time.Hour,
+	}
+	errs := make(chan VoiceError, 1)
+	m := testManager(t, cfg)
+	m.signaler.SendToClient = func(clientID string, event any) {}
+	m.signaler.SendToUser = func(userID string, event any) {
+		if event, ok := event.(VoiceError); ok {
+			errs <- event
+		}
+	}
+	defer m.Shutdown()
+
+	if err := m.Join("ch", "u", "conn"); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	m.DestroyRoom("ch")
+
+	select {
+	case event := <-errs:
+		if event.Code != CodeVoiceRoomClosed || event.ChannelID != "ch" {
+			t.Fatalf("erro = %#v, esperado voice-room-closed com channel_id ch", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("voice-room-closed não foi enviado")
+	}
+}
+
+// TestLateLeaveCarriesOldPeerID garante que um voice_leave atrasado de uma
+// remoção assíncrona leva o peer_id antigo, distinto do peer_id do rejoin.
+func TestLateLeaveCarriesOldPeerID(t *testing.T) {
+	cfg := &config.Config{
+		VoiceVideoCodec:         "vp8",
+		VoiceVideoSlots:         2,
+		VoiceAudioSlots:         2,
+		VoiceMaxRoomPeers:       10,
+		VoiceMaxRoomsPerUser:    1,
+		VoiceSignalRateLimit:    100,
+		VoiceSignalRateBurst:    100,
+		VoiceSubscribeRateLimit: 100,
+		VoiceSubscribeRateBurst: 100,
+		VoiceRoomCleanupGrace:   time.Hour,
+	}
+	var received []any
+	m := testManager(t, cfg)
+	m.signaler.VoiceAudience = func(channelID string) map[string]bool { return map[string]bool{"u": true} }
+	m.signaler.SendToClient = func(clientID string, event any) { received = append(received, event) }
+
+	rejoined := false
+	m.signaler.BroadcastToUsers = func(allowed map[string]bool, event any) {
+		if leave, ok := event.(VoiceLeave); ok && !rejoined {
+			rejoined = true
+			if err := m.Join("ch", "u", "conn"); err != nil {
+				t.Fatalf("rejoin durante a remoção: %v", err)
+			}
+			received = append(received, leave)
+		}
+	}
+	defer m.Shutdown()
+
+	if err := m.Join("ch", "u", "conn"); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	room := m.getRoom("ch")
+	old := room.peer("u")
+	received = nil
+
+	room.removePeer(old)
+
+	if len(received) != 2 {
+		t.Fatalf("eventos = %#v, esperado voice_joined seguido de voice_leave", received)
+	}
+	joined, ok := received[0].(VoiceJoined)
+	if !ok {
+		t.Fatalf("primeiro evento = %T, esperado VoiceJoined", received[0])
+	}
+	leave, ok := received[1].(VoiceLeave)
+	if !ok {
+		t.Fatalf("segundo evento = %T, esperado VoiceLeave", received[1])
+	}
+	if leave.PeerID != old.id || leave.PeerID == joined.PeerID {
+		t.Fatalf("voice_leave atrasado com peer_id %q; esperado o do peer antigo (%q), diferente do novo (%q)",
+			leave.PeerID, old.id, joined.PeerID)
 	}
 }

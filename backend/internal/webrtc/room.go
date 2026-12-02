@@ -514,6 +514,8 @@ func (r *Room) addPeer(userID, clientID string) error {
 		r.m.signaler.SendToClient(clientID, VoiceJoined{
 			Type:           EventTypeVoiceJoined,
 			ChannelID:      r.channelID,
+			PeerID:         peer.id,
+			VideoCodec:     r.m.cfg.VoiceVideoCodec,
 			Members:        members,
 			ActiveSpeakers: r.currentTopK(),
 		})
@@ -602,6 +604,7 @@ func (r *Room) removePeer(peer *Peer) {
 		Type:      EventTypeVoiceLeave,
 		ChannelID: r.channelID,
 		UserID:    peer.userID,
+		PeerID:    peer.id,
 	})
 }
 
@@ -838,15 +841,19 @@ func (r *Room) destroyWithClosedNotice() {
 
 	allowed := r.m.audience(r.channelID)
 	for _, p := range peers {
+		// Vai a todas as conexões do usuário, então leva o canal: sem ele, um
+		// cliente em call em outro canal não sabia se o aviso era da call dele.
 		r.m.signaler.SendToUser(p.userID, VoiceError{
-			Type:    "error",
-			Message: "sala de voz encerrada",
-			Code:    CodeVoiceRoomClosed,
+			Type:      "error",
+			Message:   "sala de voz encerrada",
+			Code:      CodeVoiceRoomClosed,
+			ChannelID: r.channelID,
 		})
 		r.m.broadcastTo(allowed, VoiceLeave{
 			Type:      EventTypeVoiceLeave,
 			ChannelID: r.channelID,
 			UserID:    p.userID,
+			PeerID:    p.id,
 		})
 		r.m.trackUserRoom(p.userID, r.channelID, false)
 		p.close()

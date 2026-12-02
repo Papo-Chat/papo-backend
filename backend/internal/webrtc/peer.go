@@ -2,12 +2,17 @@ package webrtc
 
 import (
 	"fmt"
+	"math/rand/v2"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"papo/internal/models"
 
+	"github.com/google/uuid"
 	"github.com/pion/rtcp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -48,6 +53,12 @@ type Peer struct {
 	m      *Manager
 	room   *Room
 	userID string
+
+	// id identifica esta entrada na call (um voice_join aceito) e nunca é
+	// reutilizado. Vai no voice_joined, voice_leave e em todo evento unicast
+	// deste peer, para o cliente distinguir a call atual de uma anterior pela
+	// mesma conexão: sair e entrar de novo cria outro Peer, com outro id.
+	id string
 
 	mu     sync.Mutex
 	pc     *webrtc.PeerConnection
@@ -117,6 +128,17 @@ type Peer struct {
 
 	audioSet []string // top-K de áudio atual (p/ detecção de mudança)
 
+	// routesRevision numera os snapshots de voice_audio_routes e
+	// voice_video_routes deste peer (ver VoiceAudioRoutes.Revision).
+	routesRevision uint64
+
+	// Alocador de CSRC traduzido por PeerConnection (RFC 3550 / RFC 7667
+	// §3.6.2): único entre slots de vídeo e disjunto dos SSRCs desta sessão
+	// BUNDLE (locais e remotos).
+	routeCSRCNext uint32
+	routeCSRCUsed uint32
+	remoteSSRCs   map[uint32]struct{}
+
 	// fila de renegociação (D4): worker sequencial por PC
 	renegQueue chan func() error
 	renegStop  chan struct{}
@@ -129,16 +151,19 @@ func newPeer(m *Manager, room *Room, userID, clientID string) *Peer {
 		m:               m,
 		room:            room,
 		userID:          userID,
+		id:              uuid.NewString(),
 		signalingClient: clientID,
+		routeCSRCNext:   rand.Uint32(),
 
 		muted: true,
 
 		fanouts:          make(map[string]*fanout),
 		pendingVideoSubs: make(map[string]pendingVideoSubscription),
 		midRole:          make(map[string]trackRole),
-		activeMidRole: make(map[string]trackRole),
-		renegQueue:    make(chan func() error, 64),
-		renegStop:     make(chan struct{}),
+		activeMidRole:    make(map[string]trackRole),
+		remoteSSRCs:      make(map[uint32]struct{}),
+		renegQueue:       make(chan func() error, 64),
+		renegStop:        make(chan struct{}),
 	}
 	go p.renegWorker()
 	return p
@@ -161,11 +186,7 @@ func (p *Peer) renegWorker() {
 		case fn := <-p.renegQueue:
 			if err := fn(); err != nil {
 				// Renegociação falhou: o cliente vê o erro e pode tentar de novo.
-				// Vai à conexão dona do signaling (p.mu solto durante o send).
-				p.mu.Lock()
-				clientID := p.signalingClient
-				p.mu.Unlock()
-				p.m.sendErrorToClient(clientID, err)
+				p.sendError(err)
 			}
 		}
 	}
@@ -219,6 +240,43 @@ func (p *Peer) ownsClient(clientID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return clientID != "" && p.signalingClient == clientID
+}
+
+// sendToOwner envia um evento unicast à conexão dona do signaling deste peer.
+// A supressão para peers já encerrados é best-effort (não atômica), pois
+// SendToClient ocorre com p.mu solto; peer_id continua sendo a barreira
+// autoritativa contra eventos atrasados de uma call anterior.
+func (p *Peer) sendToOwner(event any) {
+	if p.m.signaler.SendToClient == nil {
+		return
+	}
+	p.mu.Lock()
+	closed := p.closed
+	clientID := p.signalingClient
+	p.mu.Unlock()
+	if closed || clientID == "" {
+		return
+	}
+	p.m.signaler.SendToClient(clientID, event)
+}
+
+// sendError envia um erro assíncrono de sinalização de voz à conexão dona
+// deste peer, escopado por channel_id e peer_id.
+func (p *Peer) sendError(err error) {
+	if err == nil {
+		return
+	}
+	code := voiceErrorCode(err)
+	if code == "" {
+		code = CodeVoiceNotFound
+	}
+	p.sendToOwner(VoiceError{
+		Type:      "error",
+		Message:   err.Error(),
+		Code:      code,
+		ChannelID: p.room.channelID,
+		PeerID:    p.id,
+	})
 }
 
 // ensurePC cria a PeerConnection na primeira vez (o worker de renegociação é
@@ -312,6 +370,8 @@ func (p *Peer) handleOffer(
 
 	p.mu.Unlock()
 
+	offerSSRCs := collectOfferSSRCs(sdp)
+
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
 		SDP:  sdp,
@@ -325,10 +385,19 @@ func (p *Peer) handleOffer(
 		return err
 	}
 
+	var (
+		videoSlots, audioSlots, screenAudioSlots []*slot
+		collisionUpdates                         []any
+		collisionPLIs                            []pliTarget
+	)
 	if firstOffer {
-		if err := p.allocateSlots(); err != nil {
+		p.replaceOfferSSRCs(offerSSRCs)
+		videoSlots, audioSlots, screenAudioSlots, err = p.allocateSlots(pc)
+		if err != nil {
 			return err
 		}
+	} else {
+		collisionUpdates, collisionPLIs = p.replaceOfferSSRCs(offerSSRCs)
 	}
 
 	if cameraStopped {
@@ -355,12 +424,22 @@ func (p *Peer) handleOffer(
 	}
 
 	// voice_answer (unicast à conexão dona do signaling) — p.mu solto.
-	if p.m.signaler.SendToClient != nil {
-		p.m.signaler.SendToClient(clientID, VoiceAnswer{
-			Type:      EventTypeVoiceAnswer,
-			ChannelID: p.room.channelID,
-			SDP:       answer.SDP,
-		})
+	p.sendToOwner(VoiceAnswer{
+		Type:      EventTypeVoiceAnswer,
+		ChannelID: p.room.channelID,
+		PeerID:    p.id,
+		SDP:       answer.SDP,
+	})
+	if firstOffer {
+		// Publica os slots só após o voice_answer para que voice_video_routes
+		// de assinaturas pendentes nunca chegue antes da SDP que apresenta as
+		// tracks ao cliente.
+		p.publishSlots(videoSlots, audioSlots, screenAudioSlots)
+	} else if len(collisionUpdates) > 0 {
+		p.sendRouteUpdates(collisionUpdates)
+		for _, target := range collisionPLIs {
+			sendPLIBurst(target.owner.PC(), target.track)
+		}
 	}
 	return nil
 }
@@ -403,20 +482,14 @@ func (p *Peer) setupPCEvents(pc *webrtc.PeerConnection) {
 			return
 		}
 		init := candidate.ToJSON()
-		// ICE do servidor vai à conexão dona do signaling (p.mu para ler o
-		// clientID; o send é feito fora do lock).
-		p.mu.Lock()
-		clientID := p.signalingClient
-		p.mu.Unlock()
-		if clientID != "" && p.m.signaler.SendToClient != nil {
-			p.m.signaler.SendToClient(clientID, VoiceICECandidate{
-				Type:          EventTypeVoiceICECandidate,
-				ChannelID:     p.room.channelID,
-				Candidate:     init.Candidate,
-				SDPMid:        init.SDPMid,
-				SDPMLineIndex: intFromU16Ptr(init.SDPMLineIndex),
-			})
-		}
+		p.sendToOwner(VoiceICECandidate{
+			Type:          EventTypeVoiceICECandidate,
+			ChannelID:     p.room.channelID,
+			PeerID:        p.id,
+			Candidate:     init.Candidate,
+			SDPMid:        init.SDPMid,
+			SDPMLineIndex: intFromU16Ptr(init.SDPMLineIndex),
+		})
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -433,6 +506,8 @@ func (p *Peer) setupPCEvents(pc *webrtc.PeerConnection) {
 // registro do SSRC (active speaker) é feito SEM p.mu para não criar o ciclo
 // de lock p.mu → m.ssrcMu → r.mu → p.mu.
 func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
+	trackSSRC := uint32(track.SSRC())
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -454,7 +529,7 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		p.audioTrack = track
 		p.audioMID = mid
 
-		newSSRC = uint32(track.SSRC())
+		newSSRC = trackSSRC
 		oldSSRC = p.audioSSRC
 		p.audioSSRC = newSSRC
 
@@ -479,6 +554,13 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		p.screenAudioMID = mid
 	}
 	p.mu.Unlock()
+
+	if collisionUpdates, collisionPLIs := p.rotateCollidingVideoSlots(trackSSRC); len(collisionUpdates) > 0 {
+		p.sendRouteUpdates(collisionUpdates)
+		for _, target := range collisionPLIs {
+			sendPLIBurst(target.owner.PC(), target.track)
+		}
+	}
 
 	if oldFanout != nil && oldFanout.track != track {
 		oldFanout.destroy()
@@ -552,6 +634,7 @@ func (p *Peer) rebindSlot(pub *Peer, kind string, track *webrtc.TrackRemote) {
 		p.mu.Unlock()
 		return
 	}
+	before := p.slotRoutesLocked(routeScopeForKind(kind))
 	rebound := false
 	for _, s := range p.slotPoolLocked(kind) {
 		if s.owner == pub && s.kind == kind && s.src != track {
@@ -559,7 +642,10 @@ func (p *Peer) rebindSlot(pub *Peer, kind string, track *webrtc.TrackRemote) {
 			rebound = true
 		}
 	}
+	updates := p.routeUpdatesLocked(before)
 	p.mu.Unlock()
+
+	p.sendRouteUpdates(updates)
 
 	if rebound && isVideoKind(kind) {
 		sendPLIBurst(pub.PC(), track)
@@ -571,13 +657,10 @@ func (p *Peer) rebindSlot(pub *Peer, kind string, track *webrtc.TrackRemote) {
 // os transceivers na ordem das m-lines do offer, então os K primeiros
 // transceivers de áudio do cliente ficam com o microfone dos participantes e
 // os S seguintes com o áudio das transmissões. Cliente que não oferece os S
-// extras entra normalmente e apenas não recebe esse áudio. As chamadas AddTransceiverFromTrack são feitas SEM p.mu;
-// as slices de slots são publicadas sob p.mu ao final.
-func (p *Peer) allocateSlots() error {
-	pc := p.PC()
-	if pc == nil {
-		return ErrVoiceNotFound
-	}
+// extras entra normalmente e apenas não recebe esse áudio. As chamadas AddTrack
+// são feitas SEM p.mu; as slices de slots são publicadas por publishSlots após
+// o voice_answer.
+func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*slot, error) {
 	n := p.m.cfg.VoiceVideoSlots
 	k := p.m.cfg.VoiceAudioSlots
 	sa := p.m.cfg.VoiceScreenAudioSlots
@@ -596,18 +679,19 @@ func (p *Peer) allocateSlots() error {
 			"papo-video",
 		)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		sender, err := pc.AddTrack(track)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		s := &slot{
 			peer:   p,
 			sender: sender,
 			local:  track,
+			ssrc:   senderSSRC(sender),
 		}
 		s.startRTCPFeedback()
 		videoSlots = append(videoSlots, s)
@@ -621,18 +705,19 @@ func (p *Peer) allocateSlots() error {
 			"papo-audio",
 		)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		sender, err := pc.AddTrack(track)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		audioSlots = append(audioSlots, &slot{
 			peer:   p,
 			sender: sender,
 			local:  track,
+			ssrc:   senderSSRC(sender),
 		})
 	}
 
@@ -644,22 +729,41 @@ func (p *Peer) allocateSlots() error {
 			"papo-screen-audio",
 		)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		sender, err := pc.AddTrack(track)
 		if err != nil {
-			return err
+			return nil, nil, nil, err
 		}
 
 		screenAudioSlots = append(screenAudioSlots, &slot{
 			peer:   p,
 			sender: sender,
 			local:  track,
+			ssrc:   senderSSRC(sender),
 		})
 	}
 
+	return videoSlots, audioSlots, screenAudioSlots, nil
+}
+
+func senderSSRC(sender *webrtc.RTPSender) uint32 {
+	if sender == nil {
+		return 0
+	}
+	if encodings := sender.GetParameters().Encodings; len(encodings) > 0 {
+		return uint32(encodings[0].SSRC)
+	}
+	return 0
+}
+
+func (p *Peer) publishSlots(videoSlots, audioSlots, screenAudioSlots []*slot) {
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
 	p.videoSlots = videoSlots
 	p.audioSlots = audioSlots
 	p.screenAudioSlots = screenAudioSlots
@@ -672,18 +776,12 @@ func (p *Peer) allocateSlots() error {
 	p.pendingVideoSubs = make(map[string]pendingVideoSubscription)
 	p.mu.Unlock()
 
-	// O primeiro answer já pode ser emitido depois disso; processar aqui garante
-	// que subscribes recebidos cedo não sejam perdidos.
+	// Processa os subscribes que chegaram antes de publicar os slots.
 	for _, sub := range pending {
 		if err := p.assignSlot(sub.pub, sub.kind); err != nil {
-			p.mu.Lock()
-			clientID := p.signalingClient
-			p.mu.Unlock()
-			p.m.sendErrorToClient(clientID, err)
+			p.sendError(err)
 		}
 	}
-
-	return nil
 }
 
 // trackOfKind retorna a track recebida do peer para o kind
@@ -848,25 +946,19 @@ func (p *Peer) assignSlot(pub *Peer, kind string) error {
 		return ErrVoiceRoomClosed
 	}
 
-	beforeRoutes := p.audioRoutesLocked()
-
 	slot := p.findSlotFor(pub, kind)
 	if slot == nil {
 		p.mu.Unlock()
 		return ErrVoiceRoomFull
 	}
 
+	before := p.slotRoutesLocked(routeScopeForKind(kind))
 	slot.assignWithFanout(pub, kind, track, fanout)
-
-	afterRoutes := p.audioRoutesLocked()
-	clientID := p.signalingClient
+	updates := p.routeUpdatesLocked(before)
 
 	p.mu.Unlock()
 
-	// Só o áudio da tela aparece nas rotas; para vídeo o snapshot não muda.
-	if !sameAudioRoutes(beforeRoutes, afterRoutes) {
-		p.sendAudioRoutes(clientID, afterRoutes)
-	}
+	p.sendRouteUpdates(updates)
 
 	if isVideoKind(kind) {
 		// Pion chamada com p.mu solto. Um pequeno burst melhora a recuperação
@@ -900,7 +992,7 @@ func (p *Peer) releaseSlot(pubID, kind string) {
 	pub := p.room.peer(pubID) // resolve ANTES de p.mu (evita p.mu → r.mu)
 
 	p.mu.Lock()
-	before := p.audioRoutesLocked()
+	before := p.slotRoutesLocked(routeScopeForKind(kind))
 	if pub != nil {
 		delete(p.pendingVideoSubs, videoSubscriptionKey(pub, kind))
 		for _, s := range p.slotPoolLocked(kind) {
@@ -909,13 +1001,10 @@ func (p *Peer) releaseSlot(pubID, kind string) {
 			}
 		}
 	}
-	after := p.audioRoutesLocked()
-	clientID := p.signalingClient
+	updates := p.routeUpdatesLocked(before)
 	p.mu.Unlock()
 
-	if !sameAudioRoutes(before, after) {
-		p.sendAudioRoutes(clientID, after)
-	}
+	p.sendRouteUpdates(updates)
 }
 
 // audioRoutesLocked lista as rotas de áudio do subscriber: os slots de
@@ -958,15 +1047,285 @@ func sameAudioRoutes(a, b []VoiceAudioRoute) bool {
 	return true
 }
 
-func (p *Peer) sendAudioRoutes(clientID string, routes []VoiceAudioRoute) {
-	if clientID == "" || p.m.signaler.SendToClient == nil {
-		return
+const maxOfferSSRCs = 64
+
+type pliTarget struct {
+	owner *Peer
+	track *webrtc.TrackRemote
+}
+
+// collectOfferSSRCs extrai até maxOfferSSRCs valores únicos de a=ssrc:<id>
+// das m-lines publicadoras (sendonly/sendrecv) de um offer SDP do cliente,
+// evitando colisões com o namespace CSRC da sessão BUNDLE antes de OnTrack
+// sem permitir que offers repetidos inflem o estado do peer.
+func collectOfferSSRCs(raw string) []uint32 {
+	var desc sdp.SessionDescription
+	if err := desc.UnmarshalString(normalizeSDP(raw)); err != nil {
+		return nil
 	}
-	p.m.signaler.SendToClient(clientID, VoiceAudioRoutes{
-		Type:      EventTypeVoiceAudioRoutes,
-		ChannelID: p.room.channelID,
-		Routes:    routes,
-	})
+	seen := make(map[uint32]struct{})
+	var out []uint32
+	for _, media := range desc.MediaDescriptions {
+		if !mediaPublishes(media) {
+			continue
+		}
+		for _, attr := range media.Attributes {
+			if attr.Key != "ssrc" {
+				continue
+			}
+			head, _, _ := strings.Cut(attr.Value, " ")
+			v, err := strconv.ParseUint(head, 10, 32)
+			if err != nil || v == 0 {
+				continue
+			}
+			id := uint32(v)
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+			if len(out) >= maxOfferSSRCs {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// replaceOfferSSRCs substitui o conjunto limitado de SSRCs declarados pelo
+// offer atual do peer (no máximo maxOfferSSRCs entradas) e rotaciona qualquer
+// slot de vídeo de saída cujo CSRC ativo colida com os SSRCs recém-anunciados.
+func (p *Peer) replaceOfferSSRCs(ssrcs []uint32) ([]any, []pliTarget) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil
+	}
+	if len(ssrcs) == 0 {
+		p.remoteSSRCs = nil
+		return nil, nil
+	}
+	limit := len(ssrcs)
+	if limit > maxOfferSSRCs {
+		limit = maxOfferSSRCs
+	}
+	next := make(map[uint32]struct{}, limit)
+	for _, ssrc := range ssrcs {
+		if ssrc == 0 {
+			continue
+		}
+		next[ssrc] = struct{}{}
+		if len(next) >= maxOfferSSRCs {
+			break
+		}
+	}
+	p.remoteSSRCs = next
+	return p.rotateCollidingVideoSlotsLocked(ssrcs)
+}
+
+// rotateCollidingVideoSlots verifica se algum SSRC recém-recebido (ex.: via
+// OnTrack) colide com o CSRC ativo de um slot de vídeo de saída e rotaciona
+// apenas os slots afetados.
+func (p *Peer) rotateCollidingVideoSlots(ssrcs ...uint32) ([]any, []pliTarget) {
+	if len(ssrcs) == 0 {
+		return nil, nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, nil
+	}
+	return p.rotateCollidingVideoSlotsLocked(ssrcs)
+}
+
+func (p *Peer) rotateCollidingVideoSlotsLocked(ssrcs []uint32) ([]any, []pliTarget) {
+	var colliding map[uint32]struct{}
+	for _, ssrc := range ssrcs {
+		if ssrc == 0 {
+			continue
+		}
+		for _, s := range p.videoSlots {
+			if s != nil && s.owner != nil && s.fwd != nil && s.fwd.routeID == ssrc {
+				if colliding == nil {
+					colliding = make(map[uint32]struct{})
+				}
+				colliding[ssrc] = struct{}{}
+			}
+		}
+	}
+	if len(colliding) == 0 {
+		return nil, nil
+	}
+	before := p.slotRoutesLocked(routeScopeVideo)
+	var plis []pliTarget
+	for _, s := range p.videoSlots {
+		if s == nil || s.owner == nil || s.fwd == nil || s.fwd.fanout == nil {
+			continue
+		}
+		if _, hit := colliding[s.fwd.routeID]; !hit {
+			continue
+		}
+		s.assignWithFanout(s.owner, s.kind, s.src, s.fwd.fanout)
+		plis = append(plis, pliTarget{owner: s.owner, track: s.src})
+	}
+	return p.routeUpdatesLocked(before), plis
+}
+
+// nextVideoRouteCSRCLocked aloca um CSRC traduzido único nesta PeerConnection
+// para uma época de atribuição de vídeo (RFC 3550 / RFC 7667 §3.6.2). Pula 0 e
+// qualquer SSRC local ou remoto conhecido desta sessão BUNDLE; retorna 0 em
+// exaustão (fail-closed). O caller segura p.mu.
+func (p *Peer) nextVideoRouteCSRCLocked() uint32 {
+	for p.routeCSRCUsed < ^uint32(0) {
+		p.routeCSRCUsed++
+		p.routeCSRCNext++
+		candidate := p.routeCSRCNext
+		if candidate == 0 || p.usesSSRCLocked(candidate) {
+			continue
+		}
+		return candidate
+	}
+	return 0
+}
+
+func remoteTrackSSRC(track *webrtc.TrackRemote) uint32 {
+	if track == nil {
+		return 0
+	}
+	return uint32(track.SSRC())
+}
+
+func (p *Peer) usesSSRCLocked(id uint32) bool {
+	if id == p.audioSSRC ||
+		id == remoteTrackSSRC(p.videoTrack) ||
+		id == remoteTrackSSRC(p.screenTrack) ||
+		id == remoteTrackSSRC(p.screenAudioTrack) {
+		return true
+	}
+	if _, ok := p.remoteSSRCs[id]; ok {
+		return true
+	}
+	for _, s := range p.videoSlots {
+		if s != nil && s.ssrc == id {
+			return true
+		}
+	}
+	for _, s := range p.audioSlots {
+		if s != nil && s.ssrc == id {
+			return true
+		}
+	}
+	for _, s := range p.screenAudioSlots {
+		if s != nil && s.ssrc == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Peer) videoRoutesLocked() []VoiceVideoRoute {
+	routes := make([]VoiceVideoRoute, 0, len(p.videoSlots))
+	for _, s := range p.videoSlots {
+		if s == nil || s.local == nil || s.owner == nil {
+			continue
+		}
+		route := VoiceVideoRoute{
+			TrackID: s.local.ID(),
+			UserID:  s.owner.userID,
+			Kind:    s.kind,
+		}
+		if s.fwd != nil && s.fwd.routeID != 0 {
+			route.RTPRouteID = s.fwd.routeID
+		}
+		routes = append(routes, route)
+	}
+	return routes
+}
+
+func sameVideoRoutes(a, b []VoiceVideoRoute) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+type routeScope uint8
+
+const (
+	routeScopeAudio routeScope = 1 << iota
+	routeScopeVideo
+	routeScopeAll = routeScopeAudio | routeScopeVideo
+)
+
+func routeScopeForKind(kind string) routeScope {
+	if isVideoKind(kind) {
+		return routeScopeVideo
+	}
+	return routeScopeAudio
+}
+
+// slotRoutes guarda o recorte de rotas de antes de uma mudança de slots, para
+// routeUpdatesLocked comparar e emitir apenas o domínio afetado.
+type slotRoutes struct {
+	scope routeScope
+	audio []VoiceAudioRoute
+	video []VoiceVideoRoute
+}
+
+func (p *Peer) slotRoutesLocked(scope routeScope) slotRoutes {
+	out := slotRoutes{scope: scope}
+	if scope&routeScopeAudio != 0 {
+		out.audio = p.audioRoutesLocked()
+	}
+	if scope&routeScopeVideo != 0 {
+		out.video = p.videoRoutesLocked()
+	}
+	return out
+}
+
+// routeUpdatesLocked compara as rotas atuais com before e devolve os
+// snapshots a enviar, já numerados. A revision é tirada sob p.mu, na mesma
+// ordem em que as mudanças aconteceram; o envio fica para depois de soltar o
+// lock (sendRouteUpdates). Rotas iguais não geram snapshot.
+func (p *Peer) routeUpdatesLocked(before slotRoutes) []any {
+	var updates []any
+	if before.scope&routeScopeAudio != 0 {
+		if audio := p.audioRoutesLocked(); !sameAudioRoutes(before.audio, audio) {
+			p.routesRevision++
+			updates = append(updates, VoiceAudioRoutes{
+				Type:      EventTypeVoiceAudioRoutes,
+				ChannelID: p.room.channelID,
+				PeerID:    p.id,
+				Revision:  p.routesRevision,
+				Routes:    audio,
+			})
+		}
+	}
+	if before.scope&routeScopeVideo != 0 {
+		if video := p.videoRoutesLocked(); !sameVideoRoutes(before.video, video) {
+			p.routesRevision++
+			updates = append(updates, VoiceVideoRoutes{
+				Type:      EventTypeVoiceVideoRoutes,
+				ChannelID: p.room.channelID,
+				PeerID:    p.id,
+				Revision:  p.routesRevision,
+				Routes:    video,
+			})
+		}
+	}
+	return updates
+}
+
+// sendRouteUpdates envia os snapshots de routeUpdatesLocked (p.mu solto).
+func (p *Peer) sendRouteUpdates(updates []any) {
+	for _, update := range updates {
+		p.sendToOwner(update)
+	}
 }
 
 // releaseAllFrom libera todos os slots do subscriber que forwardam do
@@ -976,7 +1335,7 @@ func (p *Peer) releaseAllFrom(pub *Peer) {
 		return
 	}
 	p.mu.Lock()
-	before := p.audioRoutesLocked()
+	before := p.slotRoutesLocked(routeScopeAll)
 	for _, s := range p.videoSlots {
 		if s.owner == pub {
 			s.release()
@@ -992,13 +1351,10 @@ func (p *Peer) releaseAllFrom(pub *Peer) {
 			s.release()
 		}
 	}
-	after := p.audioRoutesLocked()
-	clientID := p.signalingClient
+	updates := p.routeUpdatesLocked(before)
 	p.mu.Unlock()
 
-	if !sameAudioRoutes(before, after) {
-		p.sendAudioRoutes(clientID, after)
-	}
+	p.sendRouteUpdates(updates)
 }
 
 // releaseFrom libera os slots do subscriber que forwardam (pub, kind) — usado
@@ -1009,20 +1365,17 @@ func (p *Peer) releaseFrom(pub *Peer, kind string) {
 	}
 
 	p.mu.Lock()
-	before := p.audioRoutesLocked()
+	before := p.slotRoutesLocked(routeScopeForKind(kind))
 	delete(p.pendingVideoSubs, videoSubscriptionKey(pub, kind))
 	for _, s := range p.slotPoolLocked(kind) {
 		if s.owner == pub && s.kind == kind {
 			s.release()
 		}
 	}
-	after := p.audioRoutesLocked()
-	clientID := p.signalingClient
+	updates := p.routeUpdatesLocked(before)
 	p.mu.Unlock()
 
-	if !sameAudioRoutes(before, after) {
-		p.sendAudioRoutes(clientID, after)
-	}
+	p.sendRouteUpdates(updates)
 }
 
 // setAudioSet atualiza o conjunto de áudio do subscriber.
@@ -1056,7 +1409,7 @@ func (p *Peer) setAudioSet(
 		p.mu.Unlock()
 		return
 	}
-	beforeRoutes := p.audioRoutesLocked()
+	before := p.slotRoutesLocked(routeScopeAudio)
 
 	// Não mantenha referência à slice do caller.
 	p.audioSet = append(p.audioSet[:0], set...)
@@ -1159,13 +1512,10 @@ func (p *Peer) setAudioSet(
 		assigned[owner] = true
 	}
 
-	afterRoutes := p.audioRoutesLocked()
-	clientID := p.signalingClient
+	updates := p.routeUpdatesLocked(before)
 	p.mu.Unlock()
 
-	if !sameAudioRoutes(beforeRoutes, afterRoutes) {
-		p.sendAudioRoutes(clientID, afterRoutes)
-	}
+	p.sendRouteUpdates(updates)
 }
 
 // sendPLI pede um keyframe ao publisher na troca de conteúdo de slot de vídeo
