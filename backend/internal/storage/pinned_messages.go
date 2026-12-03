@@ -126,7 +126,7 @@ func UnpinMessage(ctx context.Context, channelID, messageID string) (bool, error
 // listagem normal do canal.
 func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID string) ([]models.MessageWithAttachment, error) {
 	query := "SELECT p.id, p.channel_id, p.author_id, p.content, p.created_at, p.edited_at, p.reply_to, p.webhook_id, p.external_author, p.external_message_id, " +
-		"a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at " +
+		"a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.spoiler " +
 		"FROM (SELECT msg.id, msg.channel_id, msg.author_id, msg.content, msg.created_at, msg.edited_at, msg.reply_to, " +
 		"msg.webhook_id, msg.external_author, msg.external_message_id, pm.pinned_at " +
 		"FROM messages msg " +
@@ -153,6 +153,7 @@ func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID s
 			fileName     *string
 			sizeBytes    *int64
 			attachmentAt *time.Time
+			spoiler      *bool
 			extJSON      []byte
 		)
 		err := rows.Scan(
@@ -171,6 +172,7 @@ func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID s
 			&fileName,
 			&sizeBytes,
 			&attachmentAt,
+			&spoiler,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("falha ao ler mensagem pinada: %w", err)
@@ -202,6 +204,7 @@ func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID s
 				OriginalFileName: *fileName,
 				SizeBytes:        *sizeBytes,
 				CreatedAt:        *attachmentAt,
+				Spoiler:          spoiler != nil && *spoiler,
 			})
 		}
 	}

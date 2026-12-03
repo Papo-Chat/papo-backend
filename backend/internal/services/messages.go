@@ -943,6 +943,7 @@ func toMessageAttachments(attachments []models.Attachments) []models.MessageAtta
 			Height:           attachment.Height,
 			CreatedAt:        attachment.CreatedAt,
 			ModerationStatus: attachment.ModerationStatus,
+			Spoiler:          attachment.Spoiler,
 		})
 	}
 	return converted

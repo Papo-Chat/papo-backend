@@ -218,7 +218,8 @@ func webhookFromRequest(baseURL string, c echo.Context) (models.Webhook, error) 
 // envio de mensagem com a credencial escopada do webhook (Bearer do token,
 // nunca JWT de usuário). multipart/form-data com content, embeds (JSON),
 // external_author (JSON de autoria temporária), external_message_id (chave de
-// idempotência opcional), reply_to e attachments.
+// idempotência opcional), reply_to, attachments e spoiler_attachments
+// (índices dos attachments marcados como spoiler, como em POST /messages).
 //
 // Compartilha com mensagens humanas todo o fluxo pós-criação (WS message,
 // embeds, moderação, notificações). Retry com a mesma external_message_id
@@ -268,6 +269,11 @@ func ExecuteWebhookHandler(baseURL string, c echo.Context) error {
 				Content:          file,
 			})
 		}
+	}
+
+	if err := applySpoilerAttachmentsField(c.FormValue("spoiler_attachments"), attachments); err != nil {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
 	}
 
 	message, created, err := services.CreateWebhookMessage(c.Request().Context(), webhook,

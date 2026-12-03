@@ -83,8 +83,9 @@ func ListMessagesHandler(baseURL string, c echo.Context) error {
 }
 
 // CreateMessageHandler implementa POST /messages (multipart/form-data).
-// Campos: channel_id (obrigatório), content (opcional) e attachments
-// (arquivos, opcionais, campo repetível). Permissão: send_messages do canal
+// Campos: channel_id (obrigatório), content (opcional), attachments
+// (arquivos, opcionais, campo repetível) e spoiler_attachments (opcional,
+// índices dos attachments marcados como spoiler). Permissão: send_messages do canal
 // (livre em canais sem roles definidas) e send_attachment no servidor quando
 // há attachments.
 func CreateMessageHandler(baseURL string, c echo.Context) error {
@@ -132,6 +133,11 @@ func CreateMessageHandler(baseURL string, c echo.Context) error {
 				Content:          file,
 			})
 		}
+	}
+
+	if err := applySpoilerAttachmentsField(c.FormValue("spoiler_attachments"), inputs); err != nil {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
 	}
 
 	message, err := services.CreateMessage(c.Request().Context(), channelID, userID, content, replyTo, inputs, embeds)
@@ -567,6 +573,39 @@ func parseEmbedsField(raw string) ([]services.EmbedInput, error) {
 		return nil, err
 	}
 	return embeds, nil
+}
+
+// spoilerAttachmentsDetail é o detail do 400 de spoiler_attachments inválido.
+const spoilerAttachmentsDetail = "campo spoiler_attachments deve ser um array JSON de índices (a partir de 0) dos attachments enviados"
+
+// errInvalidSpoilerAttachments indica um spoiler_attachments que não é um
+// array JSON de inteiros ou que aponta para um attachment não enviado.
+var errInvalidSpoilerAttachments = errors.New("spoiler_attachments inválido")
+
+// applySpoilerAttachmentsField lê o campo multipart spoiler_attachments (array
+// JSON com os índices, a partir de 0 e na ordem das partes attachments, dos
+// attachments marcados como spoiler) e marca esses attachments. Campo ausente,
+// vazio ou null não marca nenhum; índice repetido é inofensivo. Retorna
+// errInvalidSpoilerAttachments quando o campo não é um array JSON de inteiros
+// ou quando um índice não corresponde a um attachment enviado.
+func applySpoilerAttachmentsField(raw string, attachments []services.AttachmentInput) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var indexes []int
+	if err := json.Unmarshal([]byte(raw), &indexes); err != nil {
+		return errInvalidSpoilerAttachments
+	}
+	for _, index := range indexes {
+		if index < 0 || index >= len(attachments) {
+			return errInvalidSpoilerAttachments
+		}
+	}
+	for _, index := range indexes {
+		attachments[index].Spoiler = true
+	}
+	return nil
 }
 
 // derefString retorna o valor da ponteira de string ou "" quando nil.

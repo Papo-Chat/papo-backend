@@ -1,0 +1,294 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"papo/internal/models"
+	"papo/internal/services"
+	"papo/internal/storage"
+	"papo/internal/websocket"
+)
+
+// TestApplySpoilerAttachmentsField cobre a leitura do campo
+// spoiler_attachments: índices válidos marcam os attachments na ordem das
+// partes, ausência/vazio/null não marca nenhum, repetição é inofensiva e
+// qualquer outra forma (JSON inválido, não inteiro, fora do intervalo) é
+// rejeitada.
+func TestApplySpoilerAttachmentsField(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		count   int
+		want    []bool
+		wantErr bool
+	}{
+		{name: "ausente", raw: "", count: 2, want: []bool{false, false}},
+		{name: "só espaços", raw: "  ", count: 1, want: []bool{false}},
+		{name: "null", raw: "null", count: 1, want: []bool{false}},
+		{name: "array vazio", raw: "[]", count: 2, want: []bool{false, false}},
+		{name: "array vazio sem attachments", raw: "[]", count: 0, want: []bool{}},
+		{name: "primeiro e terceiro", raw: "[0,2]", count: 3, want: []bool{true, false, true}},
+		{name: "fora de ordem", raw: " [ 2 , 0 ] ", count: 3, want: []bool{true, false, true}},
+		{name: "repetido", raw: "[1,1,1]", count: 2, want: []bool{false, true}},
+		{name: "JSON inválido", raw: "[0,", count: 2, wantErr: true},
+		{name: "objeto", raw: `{"0":true}`, count: 2, wantErr: true},
+		{name: "número solto", raw: "0", count: 2, wantErr: true},
+		{name: "string", raw: `["0"]`, count: 2, wantErr: true},
+		{name: "decimal", raw: "[0.5]", count: 2, wantErr: true},
+		{name: "booleano", raw: "[true]", count: 2, wantErr: true},
+		{name: "negativo", raw: "[-1]", count: 2, wantErr: true},
+		{name: "igual à quantidade", raw: "[2]", count: 2, wantErr: true},
+		{name: "sem attachments", raw: "[0]", count: 0, wantErr: true},
+		{name: "um válido e um fora", raw: "[0,5]", count: 2, wantErr: true},
+		{name: "estouro de inteiro", raw: "[99999999999999999999]", count: 2, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attachments := make([]services.AttachmentInput, tc.count)
+			err := applySpoilerAttachmentsField(tc.raw, attachments)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("esperava erro para %q", tc.raw)
+				}
+				for i, a := range attachments {
+					if a.Spoiler {
+						t.Errorf("attachment %d marcado apesar do erro", i)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("erro inesperado para %q: %v", tc.raw, err)
+			}
+			for i, a := range attachments {
+				if a.Spoiler != tc.want[i] {
+					t.Errorf("attachment %d: spoiler %v, esperava %v", i, a.Spoiler, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// spoilerFiles são três attachments com conteúdos distintos, na ordem das
+// partes multipart.
+func spoilerFiles() map[string][][2]string {
+	return map[string][][2]string{"attachments": {
+		{"um.txt", "primeiro anexo"},
+		{"dois.txt", "segundo anexo"},
+		{"tres.txt", "terceiro anexo"},
+	}}
+}
+
+// assertSpoilers confere a marcação de spoiler de cada attachment, na ordem.
+func assertSpoilers(t *testing.T, where string, attachments []models.MessageAttachment, want []bool) {
+	t.Helper()
+	if len(attachments) != len(want) {
+		t.Fatalf("%s: esperava %d attachments, obtive %d", where, len(want), len(attachments))
+	}
+	for i, a := range attachments {
+		if a.Spoiler != want[i] {
+			t.Errorf("%s: attachment %d (%s): spoiler %v, esperava %v", where, i, a.OriginalFileName, a.Spoiler, want[i])
+		}
+	}
+}
+
+// TestCreateMessageRouteSpoilerAttachments garante que spoiler_attachments
+// marca os attachments pelos índices das partes, que a marcação é gravada e
+// devolvida na criação, na listagem, nas fixadas e na edição (que não a muda),
+// e que o campo spoiler aparece também quando é false.
+func TestCreateMessageRouteSpoilerAttachments(t *testing.T) {
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+	want := []bool{true, false, true}
+
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID, "content": "com spoiler", "spoiler_attachments": "[0,2]"},
+		spoilerFiles(), authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"spoiler":false`) {
+		t.Errorf("esperava o campo spoiler presente também quando false: %s", rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	assertSpoilers(t, "criação", created.Attachments, want)
+
+	for i, a := range created.Attachments {
+		stored, err := storage.GetAttachmentByID(context.Background(), a.ID)
+		if err != nil {
+			t.Fatalf("GetAttachmentByID retornou erro: %v", err)
+		}
+		if stored.Spoiler != want[i] {
+			t.Errorf("gravado: attachment %d: spoiler %v, esperava %v", i, stored.Spoiler, want[i])
+		}
+	}
+
+	rec = do(t, e, http.MethodGet, "/channels/"+channel.ID+"/messages", nil, authCookie(token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("listagem: esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var list models.MessageList
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("falha ao decodificar listagem: %v", err)
+	}
+	if len(list.Messages) != 1 {
+		t.Fatalf("listagem: esperava 1 mensagem, obtive %d", len(list.Messages))
+	}
+	assertSpoilers(t, "listagem", list.Messages[0].Attachments, want)
+
+	rec = do(t, e, http.MethodPost, "/channels/"+channel.ID+"/messages/"+created.ID+"/pin", nil, authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("pin: esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	rec = do(t, e, http.MethodGet, "/channels/"+channel.ID+"/pinned", nil, authCookie(token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fixadas: esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var pinned models.PinnedMessageList
+	if err := json.Unmarshal(rec.Body.Bytes(), &pinned); err != nil {
+		t.Fatalf("falha ao decodificar fixadas: %v", err)
+	}
+	if len(pinned.Pinned) != 1 {
+		t.Fatalf("fixadas: esperava 1 mensagem, obtive %d", len(pinned.Pinned))
+	}
+	assertSpoilers(t, "fixadas", pinned.Pinned[0].Attachments, want)
+
+	body, _ := json.Marshal(map[string]string{"content": "editada"})
+	rec = do(t, e, http.MethodPut, "/messages/"+created.ID, body, authCookie(token))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("edição: esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var edited models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &edited); err != nil {
+		t.Fatalf("falha ao decodificar edição: %v", err)
+	}
+	assertSpoilers(t, "edição", edited.Attachments, want)
+}
+
+// TestCreateMessageRouteWithoutSpoilerAttachments garante que, sem o campo,
+// nenhum attachment sai marcado.
+func TestCreateMessageRouteWithoutSpoilerAttachments(t *testing.T) {
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID}, spoilerFiles(), authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	assertSpoilers(t, "criação", created.Attachments, []bool{false, false, false})
+}
+
+// TestCreateMessageRouteInvalidSpoilerAttachments garante o 400 problem+json
+// para spoiler_attachments inválido ou fora do intervalo, sem criar a
+// mensagem.
+func TestCreateMessageRouteInvalidSpoilerAttachments(t *testing.T) {
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+
+	for _, raw := range []string{"[0,", `["1"]`, "[1.5]", "[-1]", "[3]"} {
+		rec := doMultipart(t, e, http.MethodPost, "/messages",
+			map[string]string{"channel_id": channel.ID, "content": "x", "spoiler_attachments": raw},
+			spoilerFiles(), authCookie(token))
+		assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
+	}
+
+	// Sem attachments, qualquer índice está fora do intervalo.
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID, "content": "x", "spoiler_attachments": "[0]"},
+		nil, authCookie(token))
+	assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
+
+	messages, err := storage.ListMessagesWithAttachmentsByChannel(context.Background(), channel.ID, nil, "", 10)
+	if err != nil {
+		t.Fatalf("falha ao listar mensagens: %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("nenhuma mensagem deveria ter sido criada, obtive %d", len(messages))
+	}
+}
+
+// TestWebhookExecuteSpoilerAttachments garante o mesmo campo no envio por
+// webhook: marcação gravada e devolvida, e 400 para índice fora do intervalo.
+func TestWebhookExecuteSpoilerAttachments(t *testing.T) {
+	cleanServers(context.Background())
+	e := newApp()
+	ownerToken := webhookTestServer(t, e)
+	channel := createChannelFor(t, "ch_wh_"+randHex(4))
+	hook, hookToken := createWebhookViaRoute(t, e, ownerToken, channel.ID, "spoiler-hook")
+
+	rec := doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
+		map[string]string{"content": "ponte", "spoiler_attachments": "[1]"}, spoilerFiles(), hookToken)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	want := []bool{false, true, false}
+	assertSpoilers(t, "webhook", created.Attachments, want)
+	for i, a := range created.Attachments {
+		stored, err := storage.GetAttachmentByID(context.Background(), a.ID)
+		if err != nil {
+			t.Fatalf("GetAttachmentByID retornou erro: %v", err)
+		}
+		if stored.Spoiler != want[i] {
+			t.Errorf("gravado: attachment %d: spoiler %v, esperava %v", i, stored.Spoiler, want[i])
+		}
+	}
+
+	rec = doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
+		map[string]string{"content": "ponte", "spoiler_attachments": "[3]"}, spoilerFiles(), hookToken)
+	assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
+
+	rec = doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
+		map[string]string{"content": "ponte", "spoiler_attachments": "nao"}, spoilerFiles(), hookToken)
+	assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
+}
+
+// TestMessageEventCarriesSpoiler garante que o attachment do evento WS de
+// mensagem nova (type "message") leva spoiler, também quando é false.
+func TestMessageEventCarriesSpoiler(t *testing.T) {
+	event := websocket.MessageOutbound{
+		Type: websocket.EventTypeMessage,
+		Attachments: []models.MessageAttachment{
+			{ID: "a", Spoiler: true},
+			{ID: "b"},
+		},
+	}
+	raw, err := json.Marshal(event)
+	if err != nil {
+		t.Fatalf("falha ao serializar o evento: %v", err)
+	}
+	var decoded struct {
+		Attachments []map[string]any `json:"attachments"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("falha ao decodificar o evento: %v", err)
+	}
+	for i, want := range []bool{true, false} {
+		got, ok := decoded.Attachments[i]["spoiler"]
+		if !ok || got != want {
+			t.Errorf("attachment %d: spoiler %v (presente: %v), esperava %v", i, got, ok, want)
+		}
+	}
+}

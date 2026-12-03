@@ -241,7 +241,7 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 	fetch := limit + 1
 
 	query := "SELECT p.id, p.channel_id, p.author_id, p.content, p.created_at, p.edited_at, p.reply_to, p.webhook_id, p.external_author, p.external_message_id, " +
-		"a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.width, a.height " +
+		"a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.width, a.height, a.spoiler " +
 		"FROM (SELECT " + messageColumns + " FROM messages WHERE channel_id = $1"
 	args := []any{channelID}
 	op, order := "<", "DESC"
@@ -288,6 +288,7 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 			attachmentAt *time.Time
 			width        *int
 			height       *int
+			spoiler      *bool
 			extJSON      []byte
 		)
 		err := rows.Scan(
@@ -308,6 +309,7 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 			&attachmentAt,
 			&width,
 			&height,
+			&spoiler,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("falha ao ler mensagem: %w", err)
@@ -340,6 +342,7 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 				Width:            width,
 				Height:           height,
 				CreatedAt:        *attachmentAt,
+				Spoiler:          spoiler != nil && *spoiler,
 			})
 		}
 	}

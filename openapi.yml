@@ -2640,6 +2640,13 @@ paths:
                   items:
                     type: string
                     format: binary
+                spoiler_attachments:
+                  type: string
+                  example: '[0]'
+                  description: >
+                    Opcional. Array JSON com os índices (a partir de 0, na
+                    ordem das partes `attachments`) dos attachments marcados
+                    como spoiler; mesmas regras de POST /messages.
       responses:
         '201':
           description: Mensagem criada
@@ -2654,7 +2661,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Message'
         '400':
-          description: Corpo não-multipart, external_author/embeds inválidos ou limite excedido
+          description: Corpo não-multipart, external_author/embeds/spoiler_attachments inválidos ou limite excedido
           content:
             application/problem+json:
               schema:
@@ -4219,6 +4226,17 @@ components:
           items:
             type: string
             format: binary
+        spoiler_attachments:
+          type: string
+          example: '[0,2]'
+          description: >
+            Opcional. Array JSON serializado (string dentro do multipart) com
+            os índices, a partir de 0 e na ordem das partes `attachments`, dos
+            attachments marcados como spoiler. Ausente, vazio ou `[]` não marca
+            nenhum; índice repetido é ignorado. JSON inválido, item que não é
+            inteiro ou índice fora do intervalo dos attachments enviados
+            responde 400. A marcação é definida só no envio: a edição da
+            mensagem não a muda.
         embeds:
           type: string
           description: >
@@ -4305,6 +4323,13 @@ components:
             Estado da moderação assíncrona de imagens (nudez/gore):
             pending/processing/clean/sensitive/blocked/failed
             (pending quando a moderação está desativada).
+        spoiler:
+          type: boolean
+          description: >
+            O remetente marcou o attachment como spoiler no envio (campo
+            spoiler_attachments): o cliente esconde a mídia até a pessoa pedir
+            para ver. Sempre presente; false quando não marcado. Definido só
+            no envio: a edição da mensagem não o muda.
 
     Embed:
       type: object
