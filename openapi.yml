@@ -2646,7 +2646,9 @@ paths:
                   description: >
                     Opcional. Array JSON com os índices (a partir de 0, na
                     ordem das partes `attachments`) dos attachments marcados
-                    como spoiler; mesmas regras de POST /messages.
+                    como spoiler; mesmas regras de POST /messages. Como lá,
+                    arquivo com nome começando por `SPOILER_` também é
+                    spoiler.
       responses:
         '201':
           description: Mensagem criada
@@ -4235,8 +4237,10 @@ components:
             attachments marcados como spoiler. Ausente, vazio ou `[]` não marca
             nenhum; índice repetido é ignorado. JSON inválido, item que não é
             inteiro ou índice fora do intervalo dos attachments enviados
-            responde 400. A marcação é definida só no envio: a edição da
-            mensagem não a muda.
+            responde 400. Independente deste campo, um arquivo cujo nome
+            começa com `SPOILER_` (exatamente assim, como no Discord) também é
+            gravado como spoiler, com o nome inalterado. A marcação é definida
+            só no envio: a edição da mensagem não a muda.
         embeds:
           type: string
           description: >
@@ -4327,8 +4331,8 @@ components:
           type: boolean
           description: >
             O remetente marcou o attachment como spoiler no envio (campo
-            spoiler_attachments): o cliente esconde a mídia até a pessoa pedir
-            para ver. Sempre presente; false quando não marcado. Definido só
+            spoiler_attachments ou nome de arquivo começando com `SPOILER_`):
+            o cliente esconde a mídia até a pessoa pedir para ver. Sempre presente; false quando não marcado. Definido só
             no envio: a edição da mensagem não o muda.
 
     Embed:

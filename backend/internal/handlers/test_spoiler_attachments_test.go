@@ -292,3 +292,97 @@ func TestMessageEventCarriesSpoiler(t *testing.T) {
 		}
 	}
 }
+
+// TestCreateMessageRouteSpoilerFileNamePrefix garante a convenção do Discord:
+// arquivo com nome começando por SPOILER_ é gravado como spoiler sem o campo
+// spoiler_attachments, com o nome intacto; spoiler_photo.png (minúsculo) não.
+func TestCreateMessageRouteSpoilerFileNamePrefix(t *testing.T) {
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID},
+		map[string][][2]string{"attachments": {
+			{"SPOILER_foto.png", "primeiro anexo"},
+			{"normal.png", "segundo anexo"},
+			{"spoiler_photo.png", "terceiro anexo"},
+		}}, authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	want := []bool{true, false, false}
+	assertSpoilers(t, "prefixo", created.Attachments, want)
+	if created.Attachments[0].OriginalFileName != "SPOILER_foto.png" {
+		t.Errorf("o nome deveria ficar intacto, obtive %q", created.Attachments[0].OriginalFileName)
+	}
+	for i, a := range created.Attachments {
+		stored, err := storage.GetAttachmentByID(context.Background(), a.ID)
+		if err != nil {
+			t.Fatalf("GetAttachmentByID retornou erro: %v", err)
+		}
+		if stored.Spoiler != want[i] {
+			t.Errorf("gravado: attachment %d: spoiler %v, esperava %v", i, stored.Spoiler, want[i])
+		}
+	}
+}
+
+// TestCreateMessageRouteSpoilerFileNamePrefixWithIndexes garante que prefixo
+// e índice juntos convivem: o mesmo attachment pelos dois caminhos, e um por
+// cada caminho.
+func TestCreateMessageRouteSpoilerFileNamePrefixWithIndexes(t *testing.T) {
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID, "spoiler_attachments": "[0,2]"},
+		map[string][][2]string{"attachments": {
+			{"SPOILER_um.png", "primeiro anexo"},
+			{"SPOILER_dois.png", "segundo anexo"},
+			{"tres.png", "terceiro anexo"},
+			{"quatro.png", "quarto anexo"},
+		}}, authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	assertSpoilers(t, "prefixo e índice", created.Attachments, []bool{true, true, true, false})
+}
+
+// TestWebhookExecuteSpoilerFileNamePrefix garante a convenção do Discord no
+// envio por webhook (o caminho da ponte), sem spoiler_attachments.
+func TestWebhookExecuteSpoilerFileNamePrefix(t *testing.T) {
+	cleanServers(context.Background())
+	e := newApp()
+	ownerToken := webhookTestServer(t, e)
+	channel := createChannelFor(t, "ch_wh_"+randHex(4))
+	hook, hookToken := createWebhookViaRoute(t, e, ownerToken, channel.ID, "spoiler-prefix-hook")
+
+	rec := doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
+		map[string]string{"content": "ponte"},
+		map[string][][2]string{"attachments": {
+			{"spoiler_photo.png", "primeiro anexo"},
+			{"SPOILER_photo.png", "segundo anexo"},
+		}}, hookToken)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	assertSpoilers(t, "webhook", created.Attachments, []bool{false, true})
+	if created.Attachments[1].OriginalFileName != "SPOILER_photo.png" {
+		t.Errorf("o nome deveria ficar intacto, obtive %q", created.Attachments[1].OriginalFileName)
+	}
+}

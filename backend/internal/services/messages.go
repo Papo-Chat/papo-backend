@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -391,6 +392,9 @@ func createMessageAs(ctx context.Context, channelID, authorID, webhookID string,
 	messageAttachmentIDs := make([]string, 0, len(attachments))
 	embedOnlyNames := embedAttachmentNames(embeds)
 	for _, att := range attachments {
+		// Convenção do Discord: arquivo com nome começando por SPOILER_ é
+		// spoiler, com ou sem spoiler_attachments. O nome não muda.
+		att.Spoiler = att.Spoiler || hasSpoilerFileNamePrefix(att.OriginalFileName)
 		created, err := storeAttachment(ctx, att, mediaOwner)
 		if err != nil {
 			return models.MessageWithAttachment{}, false, err
@@ -487,6 +491,16 @@ func createMessageAs(ctx context.Context, channelID, authorID, webhookID string,
 		Embeds:        messageEmbeds,
 		UserReactions: []models.MessageUserReaction{},
 	}, true, nil
+}
+
+// spoilerFileNamePrefix é o prefixo de nome de arquivo que o Discord usa para
+// marcar um attachment como spoiler (sensível a maiúsculas, como lá).
+const spoilerFileNamePrefix = "SPOILER_"
+
+// hasSpoilerFileNamePrefix indica se o nome do attachment, como é gravado
+// (sanitizado), começa com SPOILER_.
+func hasSpoilerFileNamePrefix(originalFileName string) bool {
+	return strings.HasPrefix(utils.SanitizeFileName(originalFileName), spoilerFileNamePrefix)
 }
 
 // messageWithRelations monta a visão completa de uma mensagem já persistida
