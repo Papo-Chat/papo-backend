@@ -21,7 +21,7 @@ func decodePushJobPayload(t *testing.T, raw string) models.PushJobPayload {
 func TestBuildPushJobPayloadUserAuthor(t *testing.T) {
 	authorID := "11111111-1111-4111-8111-111111111111"
 	message := models.Message{ID: "m1", ChannelID: "c1", AuthorID: &authorID}
-	p := decodePushJobPayload(t, buildPushJobPayload(nil, message, "ana", "oi"))
+	p := decodePushJobPayload(t, buildPushJobPayload(nil, message, "ana", "oi", pushContext{}))
 	if p.AuthorID != authorID || p.WebhookID != "" || p.AuthorAvatarURL != "" {
 		t.Fatalf("autor errado: %+v", p)
 	}
@@ -38,7 +38,7 @@ func TestBuildPushJobPayloadWebhookAuthor(t *testing.T) {
 		ID: "m2", ChannelID: "c1", WebhookID: &webhookID,
 		ExternalAuthor: &models.ExternalAuthor{Name: "Bot", AvatarURL: webhookAvatarPath(webhookID)},
 	}
-	p := decodePushJobPayload(t, buildPushJobPayload(nil, message, "Bot", ""))
+	p := decodePushJobPayload(t, buildPushJobPayload(nil, message, "Bot", "", pushContext{}))
 	if p.WebhookID != webhookID || p.AuthorAvatarURL != "/webhooks/"+webhookID+"/avatar" || p.AuthorID != "" {
 		t.Fatalf("autor do webhook errado: %+v", p)
 	}
@@ -48,7 +48,7 @@ func TestBuildPushJobPayloadWebhookAuthor(t *testing.T) {
 func TestBuildPushJobPayloadWebhookWithoutExternalAuthor(t *testing.T) {
 	webhookID := "33333333-3333-4333-8333-333333333333"
 	message := models.Message{ID: "m3", ChannelID: "c1", WebhookID: &webhookID}
-	raw := buildPushJobPayload(nil, message, "", "x")
+	raw := buildPushJobPayload(nil, message, "", "x", pushContext{})
 	p := decodePushJobPayload(t, raw)
 	if p.WebhookID != webhookID || p.AuthorAvatarURL != "" || p.AuthorID != "" {
 		t.Fatalf("autor do webhook errado: %+v", p)

@@ -17,4 +17,13 @@ type PushJobPayload struct {
 	AuthorID        string `json:"author_id,omitempty"`
 	WebhookID       string `json:"webhook_id,omitempty"`
 	AuthorAvatarURL string `json:"author_avatar_url,omitempty"`
+	// Contexto de exibição (backend com PUBLIC_URL): endereço público do
+	// servidor, nomes do servidor, do canal e de quem escreveu, e a URL
+	// pública completa da imagem do autor. Vazios em jobs antigos.
+	ServerURL             string `json:"server_url,omitempty"`
+	ServerName            string `json:"server_name,omitempty"`
+	ChannelType           string `json:"channel_type,omitempty"`
+	ChannelName           string `json:"channel_name,omitempty"`
+	AuthorName            string `json:"author_name,omitempty"`
+	AuthorAvatarPublicURL string `json:"author_avatar_public_url,omitempty"`
 }

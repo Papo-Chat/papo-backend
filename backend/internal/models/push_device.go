@@ -37,4 +37,16 @@ type PushJobPayload struct {
 	AuthorID        string  `json:"author_id,omitempty"`
 	WebhookID       string  `json:"webhook_id,omitempty"`
 	AuthorAvatarURL string  `json:"author_avatar_url,omitempty"`
+
+	// Contexto de exibição, preenchido só com PUBLIC_URL definida, para o app
+	// montar a notificação completa sem abrir a conta: o endereço público do
+	// servidor, os nomes do servidor, do canal (omitido em conversa direta) e
+	// de quem escreveu, já cortados, e a URL pública completa da imagem do
+	// autor. O papo-push só os manda nos modos full e generic.
+	ServerURL             string `json:"server_url,omitempty"`
+	ServerName            string `json:"server_name,omitempty"`
+	ChannelType           string `json:"channel_type,omitempty"`
+	ChannelName           string `json:"channel_name,omitempty"`
+	AuthorName            string `json:"author_name,omitempty"`
+	AuthorAvatarPublicURL string `json:"author_avatar_public_url,omitempty"`
 }

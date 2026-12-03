@@ -12,7 +12,7 @@ func TestBuildMessageCarriesAuthor(t *testing.T) {
 		Type: "message", MessageID: "m1", ChannelID: "c1", Author: "Bot", Preview: "oi",
 		WebhookID: "w1", AuthorAvatarURL: "/webhooks/w1/avatar",
 	}
-	data := buildMessage(payload, "full").Data
+	data := buildMessage(payload, "full", "").Data
 	if data["webhook_id"] != "w1" || data["author_avatar_url"] != "/webhooks/w1/avatar" {
 		t.Fatalf("dados sem o autor: %v", data)
 	}
@@ -24,7 +24,7 @@ func TestBuildMessageCarriesAuthor(t *testing.T) {
 // TestBuildMessageOldJobWithoutAuthor: um job antigo, sem os campos, sai como antes.
 func TestBuildMessageOldJobWithoutAuthor(t *testing.T) {
 	payload := models.PushJobPayload{Type: "message", MessageID: "m1", ChannelID: "c1", Author: "Ana", Preview: "oi"}
-	data := buildMessage(payload, "full").Data
+	data := buildMessage(payload, "full", "").Data
 	want := map[string]string{"type": "message", "message_id": "m1", "channel_id": "c1"}
 	if len(data) != len(want) {
 		t.Fatalf("dados mudaram: %v", data)

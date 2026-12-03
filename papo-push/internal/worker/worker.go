@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"papo/push/internal/config"
 	"papo/push/internal/delivery"
@@ -141,7 +142,7 @@ func (w *Worker) processJob(ctx context.Context, job store.PushJob) error {
 		return w.rescheduleOrDiscard(ctx, job, delivery.Result{},
 			fmt.Errorf("falha ao decodificar o payload do job %s: %w", job.ID, err))
 	}
-	message := buildMessage(payload, w.cfg.PushPreview)
+	message := buildMessage(payload, w.cfg.PushPreview, job.UserID)
 
 	res, err := w.sendGroups(ctx, job.ID, message, groups)
 	return w.rescheduleOrDiscard(ctx, job, res, err)
@@ -254,18 +255,29 @@ func pushBackoffDelay(attempts int) time.Duration {
 	return backoff[idx]
 }
 
+const (
+	// maxMessageBytes é o teto de uma mensagem de push. O FCM recusa acima de
+	// 4096 bytes (erro permanente: o push se perde); a margem cobre o que o
+	// envelope acrescenta além do título, do corpo, dos dados e da marca.
+	maxMessageBytes = 3800
+	// maxTitleBytes limita o nome de quem escreveu no título e no corpo.
+	maxTitleBytes = 256
+)
+
 // buildMessage constrói a mensagem de push (título e corpo) a partir do payload
-// e da configuração PUSH_PREVIEW (full/generic/hidden).
-func buildMessage(payload models.PushJobPayload, preview string) delivery.Message {
-	title := payload.Author
-	body := ""
-	switch preview {
-	case "generic":
-		body = payload.Author + " enviou uma mensagem"
-	case "hidden":
-		body = "Nova mensagem"
-	default: // full
-		body = payload.Author + ": " + payload.Preview
+// e da configuração PUSH_PREVIEW (full/generic/hidden). recipientID é o
+// usuário que recebe o push.
+//
+// Nos modos full e generic, um job com o contexto de exibição (backend com
+// PUBLIC_URL) leva também server_url e recipient_id (sempre juntos: o app acha
+// a conta pelo par), server_name, channel_type, channel_name, author_name e,
+// em author_avatar_url, a URL pública completa da imagem do autor. O modo
+// hidden sai como antes.
+func buildMessage(payload models.PushJobPayload, preview string, recipientID string) delivery.Message {
+	withContext := preview != "hidden" && payload.ServerURL != "" && recipientID != ""
+	author := payload.Author
+	if withContext {
+		author = truncateBytes(author, maxTitleBytes)
 	}
 	data := map[string]string{
 		"type":       payload.Type,
@@ -275,22 +287,116 @@ func buildMessage(payload models.PushJobPayload, preview string) delivery.Messag
 	if payload.NotificationID != nil {
 		data["notification_id"] = *payload.NotificationID
 	}
+	authorAvatar := payload.AuthorAvatarURL
+	if withContext {
+		authorAvatar = payload.AuthorAvatarPublicURL
+		setIfPresent(data, map[string]string{
+			"server_url":   payload.ServerURL,
+			"recipient_id": recipientID,
+			"server_name":  payload.ServerName,
+			"channel_type": payload.ChannelType,
+			"channel_name": payload.ChannelName,
+			"author_name":  payload.AuthorName,
+		})
+	}
 	// Quem escreveu, só quando o backend mandou (jobs antigos não têm).
-	for key, value := range map[string]string{
+	setIfPresent(data, map[string]string{
 		"author_id":         payload.AuthorID,
 		"webhook_id":        payload.WebhookID,
-		"author_avatar_url": payload.AuthorAvatarURL,
-	} {
+		"author_avatar_url": authorAvatar,
+	})
+	message := delivery.Message{
+		Title: author,
+		Body:  messageBody(preview, author, payload.Preview),
+		Data:  data,
+		Tag:   notificationTag(payload.ChannelID, payload.MessageID),
+	}
+	return fitMessage(message, preview, author, payload.Preview)
+}
+
+// messageBody é o corpo do push conforme PUSH_PREVIEW.
+func messageBody(preview, author, text string) string {
+	switch preview {
+	case "generic":
+		return author + " enviou uma mensagem"
+	case "hidden":
+		return "Nova mensagem"
+	default: // full
+		return author + ": " + text
+	}
+}
+
+// setIfPresent copia para data os valores não vazios.
+func setIfPresent(data map[string]string, values map[string]string) {
+	for key, value := range values {
 		if value != "" {
 			data[key] = value
 		}
 	}
-	return delivery.Message{
-		Title: title,
-		Body:  body,
-		Data:  data,
-		Tag:   notificationTag(payload.ChannelID, payload.MessageID),
+}
+
+// fitMessage mantém a mensagem dentro de maxMessageBytes. Os nomes já têm teto
+// fixo; o que sobra fica para a URL da imagem e o texto da mensagem, e o que se
+// corta é o texto (no modo full), numa fronteira de caractere. Só se nem sem
+// texto couber, a URL da imagem sai.
+func fitMessage(message delivery.Message, preview, author, text string) delivery.Message {
+	if messageBytes(message) <= maxMessageBytes {
+		return message
 	}
+	if preview != "generic" && preview != "hidden" {
+		// Maior prefixo do texto que cabe (busca binária: o tamanho em JSON
+		// cresce com o prefixo, e escapes fazem um byte valer até seis).
+		fits := func(n int) bool {
+			candidate := message
+			candidate.Body = messageBody(preview, author, truncateBytes(text, n))
+			return messageBytes(candidate) <= maxMessageBytes
+		}
+		low, high := 0, len(text)
+		for low < high {
+			mid := (low + high + 1) / 2
+			if fits(mid) {
+				low = mid
+			} else {
+				high = mid - 1
+			}
+		}
+		message.Body = messageBody(preview, author, truncateBytes(text, low))
+		if messageBytes(message) <= maxMessageBytes {
+			return message
+		}
+	}
+	delete(message.Data, "author_avatar_url")
+	return message
+}
+
+// messageBytes mede a mensagem como ela vai em JSON: título, corpo, marca e
+// cada chave e valor dos dados, com aspas e escapes.
+func messageBytes(message delivery.Message) int {
+	size := jsonLen(message.Title) + jsonLen(message.Body) + jsonLen(message.Tag)
+	for key, value := range message.Data {
+		size += jsonLen(key) + jsonLen(value) + 2
+	}
+	return size
+}
+
+func jsonLen(s string) int {
+	encoded, err := json.Marshal(s)
+	if err != nil {
+		return len(s) * 6
+	}
+	return len(encoded)
+}
+
+// truncateBytes corta s em no máximo limit bytes sem partir um caractere.
+func truncateBytes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
 }
 
 // notificationTag monta a marca da notificação no aparelho,
