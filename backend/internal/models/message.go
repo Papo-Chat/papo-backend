@@ -42,6 +42,9 @@ type PinnedMessage struct {
 // download, evitando o salto de layout quando a mídia entra no viewport.
 // Ambos são null quando não há thumbnail (ou quando o registro não tem
 // dimensões válidas).
+// Spoiler indica que o remetente marcou o attachment como spoiler no envio
+// (campo spoiler_attachments): o cliente esconde a mídia até a pessoa pedir
+// para ver. Sempre presente; a edição da mensagem não o muda.
 type MessageAttachment struct {
 	ID               string    `json:"id"`
 	MimeType         string    `json:"mime_type"`
@@ -54,6 +57,7 @@ type MessageAttachment struct {
 	ThumbnailHeight  *int      `json:"thumbnail_height"`
 	CreatedAt        time.Time `json:"created_at"`
 	ModerationStatus string    `json:"moderation_status"`
+	Spoiler          bool      `json:"spoiler"`
 }
 
 // MessageWithAttachment é a mensagem com seus attachments, embeds e contagem

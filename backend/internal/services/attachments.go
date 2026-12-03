@@ -34,10 +34,12 @@ const maxAttachmentNameLength = 128
 // AttachmentInput é o conteúdo de um arquivo enviado em um upload (upload
 // avulso ou como attachment de uma mensagem). Apenas o nome e os bytes são
 // recebidos: o MIME type é detectado a partir do conteúdo e o tamanho é
-// calculado dos bytes gravados (nada do upload é confiado).
+// calculado dos bytes gravados (nada do upload é confiado). Spoiler é a
+// marcação de spoiler pedida pelo remetente no envio da mensagem.
 type AttachmentInput struct {
 	OriginalFileName string
 	Content          io.Reader
+	Spoiler          bool
 }
 
 // UploadAttachment recebe o conteúdo de um upload, calcula o sha256, registra
@@ -209,6 +211,7 @@ func storeAttachment(ctx context.Context, input AttachmentInput, userID string) 
 		MediaShaHash:     hash,
 		Width:            width,
 		Height:           height,
+		Spoiler:          input.Spoiler,
 		CreatedBy:        &userID,
 	})
 	if err != nil {

@@ -768,7 +768,9 @@ func TestLoginInvalidInput(t *testing.T) {
 func TestLoginBoundaryLengths(t *testing.T) {
 	MaxPasswordLength, MaxUsernameLength := getMaxLenFields()
 
-	username := strings.Repeat("a", MaxUsernameLength-2) + randHex(1)
+	// Nome aleatório completado até o limite. Nunca é só "a": esse nome
+	// TestRegisterBoundaryLengths já registra no mesmo banco.
+	username := (newRandomUsername() + strings.Repeat("a", MaxUsernameLength))[:MaxUsernameLength]
 	password := "A!" + strings.Repeat("b", MaxPasswordLength-2)
 	ip := newRandomIP()
 

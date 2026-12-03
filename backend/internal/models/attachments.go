@@ -6,6 +6,9 @@ import "time"
 // MediaShaHash referencia o blob do arquivo na tabela media; MimeType e
 // SizeBytes vêm da tabela media (join) e FilePath é resolvido do hash pelo
 // service (caminho do blob em disco).
+// Spoiler é a marcação de spoiler feita pelo remetente no envio da mensagem
+// (migrations/022_attachment_spoiler.sql), exposta nas respostas de mensagens
+// via MessageAttachment.Spoiler.
 type Attachments struct {
 	ID               string    `db:"id" json:"id"`
 	OriginalFileName string    `db:"original_file_name" json:"original_file_name"`
@@ -16,6 +19,7 @@ type Attachments struct {
 	SizeBytes        int64     `json:"size_bytes"`
 	Width            *int      `db:"width" json:"-"`
 	Height           *int      `db:"height" json:"-"`
+	Spoiler          bool      `db:"spoiler" json:"-"`
 	CreatedBy        *string   `db:"created_by" json:"-"`
 	CreatedAt        time.Time `db:"created_at" json:"created_at"`
 

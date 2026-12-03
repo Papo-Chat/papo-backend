@@ -83,8 +83,9 @@ func ListMessagesHandler(baseURL string, c echo.Context) error {
 }
 
 // CreateMessageHandler implementa POST /messages (multipart/form-data).
-// Campos: channel_id (obrigatório), content (opcional) e attachments
-// (arquivos, opcionais, campo repetível). Permissão: send_messages do canal
+// Campos: channel_id (obrigatório), content (opcional), attachments
+// (arquivos, opcionais, campo repetível) e spoiler_attachments (opcional,
+// índices dos attachments marcados como spoiler). Permissão: send_messages do canal
 // (livre em canais sem roles definidas) e send_attachment no servidor quando
 // há attachments.
 func CreateMessageHandler(baseURL string, c echo.Context) error {
@@ -134,6 +135,11 @@ func CreateMessageHandler(baseURL string, c echo.Context) error {
 		}
 	}
 
+	if err := applySpoilerAttachmentsField(c.FormValue("spoiler_attachments"), inputs); err != nil {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
+	}
+
 	message, err := services.CreateMessage(c.Request().Context(), channelID, userID, content, replyTo, inputs, embeds)
 	switch {
 	case errors.Is(err, services.ErrInvalidInput):
@@ -147,6 +153,9 @@ func CreateMessageHandler(baseURL string, c echo.Context) error {
 	case errors.Is(err, services.ErrInvalidEmbed):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", err.Error())
+	case errors.Is(err, services.ErrSpoilerOnEmbedAttachment):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", spoilerOnEmbedAttachmentDetail)
 	case errors.Is(err, services.ErrMessageNotFound):
 		return utils.SendProblem(c, baseURL, http.StatusNotFound,
 			"not-found", "Recurso não encontrado",
@@ -567,6 +576,45 @@ func parseEmbedsField(raw string) ([]services.EmbedInput, error) {
 		return nil, err
 	}
 	return embeds, nil
+}
+
+// spoilerAttachmentsDetail é o detail do 400 de spoiler_attachments inválido.
+const spoilerAttachmentsDetail = "campo spoiler_attachments deve ser um array JSON de índices (a partir de 0) dos attachments enviados"
+
+// spoilerOnEmbedAttachmentDetail é o detail do 400 de spoiler_attachments que
+// marca um attachment usado como mídia de embed.
+const spoilerOnEmbedAttachmentDetail = "spoiler_attachments não pode marcar um attachment usado como image ou thumbnail de embed (attachment_name)"
+
+// errInvalidSpoilerAttachments indica um spoiler_attachments que não é um
+// array JSON de inteiros ou que aponta para um attachment não enviado.
+var errInvalidSpoilerAttachments = errors.New("spoiler_attachments inválido")
+
+// applySpoilerAttachmentsField lê o campo multipart spoiler_attachments (array
+// JSON com os índices, a partir de 0 e na ordem das partes attachments, dos
+// attachments marcados como spoiler) e marca esses attachments. Campo ausente,
+// vazio ou null não marca nenhum; índice repetido é inofensivo. Retorna
+// errInvalidSpoilerAttachments quando o campo não é um array JSON de inteiros
+// ou quando um índice não corresponde a um attachment enviado.
+func applySpoilerAttachmentsField(raw string, attachments []services.AttachmentInput) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	// Ponteiros porque o json decodifica um item null de []int como 0, o que
+	// marcaria o primeiro attachment em vez de rejeitar o campo.
+	var indexes []*int
+	if err := json.Unmarshal([]byte(raw), &indexes); err != nil {
+		return errInvalidSpoilerAttachments
+	}
+	for _, index := range indexes {
+		if index == nil || *index < 0 || *index >= len(attachments) {
+			return errInvalidSpoilerAttachments
+		}
+	}
+	for _, index := range indexes {
+		attachments[*index].Spoiler = true
+	}
+	return nil
 }
 
 // derefString retorna o valor da ponteira de string ou "" quando nil.
