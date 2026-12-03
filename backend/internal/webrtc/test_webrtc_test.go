@@ -1454,14 +1454,6 @@ func mustVideoTrack(t *testing.T, id string) *webrtc.TrackLocalStaticRTP {
 	return track
 }
 
-// startedFanout cria um fanout já marcado como iniciado, sem readLoop, para
-// testes de troca de slot que usam TrackRemote sintética.
-func startedFanout(track *webrtc.TrackRemote) *fanout {
-	f := newFanout(track)
-	f.startOnce.Do(func() {})
-	return f
-}
-
 // cameraPublisher monta um peer publicando câmera (track remota sintética)
 // para testes de atribuição de slot de vídeo.
 func cameraPublisher(t *testing.T, m *Manager, room *Room, userID string) *Peer {
@@ -1667,6 +1659,9 @@ func TestUnregisterSSRCKeepsOtherPeer(t *testing.T) {
 	m.unregisterSSRC(1234, staying)
 	if _, ok := m.ssrcOwner[1234]; ok {
 		t.Fatal("o próprio dono não conseguiu remover o SSRC")
+	}
+}
+
 // --- voice_leave e voice-room-closed ---
 
 // TestLeaveReachesUserWithoutConnectVoice garante que quem sai da call recebe
