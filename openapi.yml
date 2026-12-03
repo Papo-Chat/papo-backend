@@ -4236,11 +4236,16 @@ components:
             os índices, a partir de 0 e na ordem das partes `attachments`, dos
             attachments marcados como spoiler. Ausente, vazio ou `[]` não marca
             nenhum; índice repetido é ignorado. JSON inválido, item que não é
-            inteiro ou índice fora do intervalo dos attachments enviados
-            responde 400. Independente deste campo, um arquivo cujo nome
-            começa com `SPOILER_` (exatamente assim, como no Discord) também é
-            gravado como spoiler, com o nome inalterado. A marcação é definida
-            só no envio: a edição da mensagem não a muda.
+            inteiro (inclusive `null`) ou índice fora do intervalo dos
+            attachments enviados responde 400. Índice de um attachment usado
+            como `image` ou `thumbnail` de embed (`attachment_name`) também
+            responde 400: esse arquivo não entra nos attachments da mensagem
+            e o embed não tem spoiler. Independente deste campo, um arquivo
+            cujo nome começa com `SPOILER_` (exatamente assim, como no
+            Discord) também é gravado como spoiler, com o nome inalterado;
+            num arquivo usado por embed o prefixo é aceito, mas não esconde a
+            mídia do embed. A marcação é definida só no envio: a edição da
+            mensagem não a muda.
         embeds:
           type: string
           description: >

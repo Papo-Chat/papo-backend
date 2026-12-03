@@ -40,6 +40,8 @@ func TestApplySpoilerAttachmentsField(t *testing.T) {
 		{name: "string", raw: `["0"]`, count: 2, wantErr: true},
 		{name: "decimal", raw: "[0.5]", count: 2, wantErr: true},
 		{name: "booleano", raw: "[true]", count: 2, wantErr: true},
+		{name: "item null", raw: "[null]", count: 2, wantErr: true},
+		{name: "null depois de um válido", raw: "[1,null]", count: 2, wantErr: true},
 		{name: "negativo", raw: "[-1]", count: 2, wantErr: true},
 		{name: "igual à quantidade", raw: "[2]", count: 2, wantErr: true},
 		{name: "sem attachments", raw: "[0]", count: 0, wantErr: true},
@@ -204,7 +206,7 @@ func TestCreateMessageRouteInvalidSpoilerAttachments(t *testing.T) {
 	createServerFor(t, userID)
 	channel := createChannelFor(t, "chn_"+randHex(4))
 
-	for _, raw := range []string{"[0,", `["1"]`, "[1.5]", "[-1]", "[3]"} {
+	for _, raw := range []string{"[0,", `["1"]`, "[1.5]", "[null]", "[-1]", "[3]"} {
 		rec := doMultipart(t, e, http.MethodPost, "/messages",
 			map[string]string{"channel_id": channel.ID, "content": "x", "spoiler_attachments": raw},
 			spoilerFiles(), authCookie(token))
@@ -384,5 +386,86 @@ func TestWebhookExecuteSpoilerFileNamePrefix(t *testing.T) {
 	assertSpoilers(t, "webhook", created.Attachments, []bool{false, true})
 	if created.Attachments[1].OriginalFileName != "SPOILER_photo.png" {
 		t.Errorf("o nome deveria ficar intacto, obtive %q", created.Attachments[1].OriginalFileName)
+	}
+}
+
+// embedOnDois é o campo embeds com um embed que usa o segundo arquivo de
+// spoilerFiles (dois.txt) como image.
+const embedOnDois = `[{"title":"com imagem","image":{"attachment_name":"dois.txt"}}]`
+
+// TestCreateMessageRouteSpoilerOnEmbedAttachment garante o 400 quando
+// spoiler_attachments marca o attachment que um embed usa como image (a
+// marcação se perderia e a mídia apareceria aberta no embed), sem criar a
+// mensagem, e que marcar os outros attachments da mesma mensagem continua
+// valendo.
+func TestCreateMessageRouteSpoilerOnEmbedAttachment(t *testing.T) {
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID, "content": "x", "embeds": embedOnDois, "spoiler_attachments": "[0,1]"},
+		spoilerFiles(), authCookie(token))
+	assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido", spoilerOnEmbedAttachmentDetail)
+
+	messages, err := storage.ListMessagesWithAttachmentsByChannel(context.Background(), channel.ID, nil, "", 10)
+	if err != nil {
+		t.Fatalf("falha ao listar mensagens: %v", err)
+	}
+	if len(messages) != 0 {
+		t.Fatalf("nenhuma mensagem deveria ter sido criada, obtive %d", len(messages))
+	}
+
+	rec = doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID, "content": "x", "embeds": embedOnDois, "spoiler_attachments": "[0,2]"},
+		spoilerFiles(), authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	// dois.txt é só mídia do embed: não entra nos attachments da mensagem.
+	assertSpoilers(t, "criação", created.Attachments, []bool{true, true})
+	if len(created.Embeds) != 1 || created.Embeds[0].Image == nil {
+		t.Errorf("esperava um embed com a image de dois.txt: %s", rec.Body.String())
+	}
+}
+
+// TestWebhookExecuteSpoilerOnEmbedAttachment garante, no envio por webhook, o
+// mesmo 400 para spoiler_attachments num attachment usado por embed, e que o
+// prefixo SPOILER_ num arquivo usado por embed continua aceito: a ponte
+// repassa o nome que veio do Discord e a mensagem não pode ser recusada por
+// isso.
+func TestWebhookExecuteSpoilerOnEmbedAttachment(t *testing.T) {
+	cleanServers(context.Background())
+	e := newApp()
+	ownerToken := webhookTestServer(t, e)
+	channel := createChannelFor(t, "ch_wh_"+randHex(4))
+	hook, hookToken := createWebhookViaRoute(t, e, ownerToken, channel.ID, "spoiler-embed-hook")
+
+	rec := doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
+		map[string]string{"content": "ponte", "embeds": embedOnDois, "spoiler_attachments": "[1]"},
+		spoilerFiles(), hookToken)
+	assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido", spoilerOnEmbedAttachmentDetail)
+
+	rec = doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
+		map[string]string{"content": "ponte", "embeds": `[{"title":"com imagem","image":{"attachment_name":"SPOILER_twist.png"}}]`},
+		map[string][][2]string{"attachments": {
+			{"um.txt", "primeiro anexo"},
+			{"SPOILER_twist.png", "segundo anexo"},
+		}}, hookToken)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("esperava status 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var created models.MessageWithAttachment
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	assertSpoilers(t, "webhook", created.Attachments, []bool{false})
+	if len(created.Embeds) != 1 || created.Embeds[0].Image == nil {
+		t.Errorf("esperava um embed com a image de SPOILER_twist.png: %s", rec.Body.String())
 	}
 }

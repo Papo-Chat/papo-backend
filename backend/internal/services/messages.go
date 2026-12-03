@@ -26,6 +26,10 @@ var ErrTooManyAttachments = errors.New("máximo de attachments por mensagem exce
 
 var ErrTooManyEmbeds = errors.New("máximo de embeds por mensagem excedido")
 
+// ErrSpoilerOnEmbedAttachment indica um attachment marcado como spoiler (por
+// spoiler_attachments) que a mensagem usa como mídia de embed.
+var ErrSpoilerOnEmbedAttachment = errors.New("attachment usado em embed marcado como spoiler")
+
 // ErrTooManyPinnedMessages indica que o canal atingiu o limite de mensagens
 // pinadas (100, README).
 var ErrTooManyPinnedMessages = errors.New("limite de mensagens pinadas por canal atingido")
@@ -219,6 +223,8 @@ func setAttachmentThumbnails(attachments *[]models.MessageAttachment, thumbnails
 // referencia uma mensagem de outro canal,
 // ErrTooManyAttachments quando a mensagem tem mais de 10 attachments,
 // ErrInvalidEmbed quando um embed customizado viola os limites de embed,
+// ErrSpoilerOnEmbedAttachment quando um attachment marcado como spoiler é
+// mídia de embed,
 // ErrChannelNotFound quando o canal não existe,
 // ErrMessageNotFound quando replyTo referencia uma mensagem inexistente,
 // ErrPermissionDenied quando o autor não pode enviar mensagens no canal ou
@@ -301,6 +307,9 @@ func createMessageAs(ctx context.Context, channelID, authorID, webhookID string,
 		return models.MessageWithAttachment{}, false, err
 	}
 	if err := validateEmbedAttachmentReferences(embeds, attachments); err != nil {
+		return models.MessageWithAttachment{}, false, err
+	}
+	if err := validateSpoilerAttachments(embeds, attachments); err != nil {
 		return models.MessageWithAttachment{}, false, err
 	}
 
@@ -501,6 +510,24 @@ const spoilerFileNamePrefix = "SPOILER_"
 // (sanitizado), começa com SPOILER_.
 func hasSpoilerFileNamePrefix(originalFileName string) bool {
 	return strings.HasPrefix(utils.SanitizeFileName(originalFileName), spoilerFileNamePrefix)
+}
+
+// validateSpoilerAttachments rejeita com ErrSpoilerOnEmbedAttachment um
+// attachment marcado como spoiler que um embed usa como image ou thumbnail
+// (attachment_name). Esse arquivo não entra nos attachments da mensagem e o
+// embed não tem spoiler, então a marcação se perderia e a mídia apareceria
+// aberta. Só a marcação explícita (spoiler_attachments) é rejeitada: o
+// prefixo SPOILER_ vem no nome do arquivo, e uma ponte que repassa esse
+// arquivo num embed não deve ter a mensagem recusada por isso. Ele também não
+// esconde a mídia do embed.
+func validateSpoilerAttachments(embeds []EmbedInput, attachments []AttachmentInput) error {
+	embedNames := embedAttachmentNames(embeds)
+	for _, att := range attachments {
+		if att.Spoiler && embedNames[utils.SanitizeFileName(att.OriginalFileName)] {
+			return ErrSpoilerOnEmbedAttachment
+		}
+	}
+	return nil
 }
 
 // messageWithRelations monta a visão completa de uma mensagem já persistida

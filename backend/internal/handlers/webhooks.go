@@ -183,6 +183,9 @@ func webhookProblem(c echo.Context, baseURL string, err error) error {
 		errors.Is(err, services.ErrDirectMessageBlocked):
 		return utils.SendProblem(c, baseURL, http.StatusForbidden,
 			"forbidden", "Acesso negado", "operação não permitida")
+	case errors.Is(err, services.ErrSpoilerOnEmbedAttachment):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", spoilerOnEmbedAttachmentDetail)
 	case errors.Is(err, services.ErrInvalidInput),
 		errors.Is(err, services.ErrInvalidEmbed),
 		errors.Is(err, services.ErrInvalidExternalAuthor),

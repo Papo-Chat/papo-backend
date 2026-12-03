@@ -153,6 +153,9 @@ func CreateMessageHandler(baseURL string, c echo.Context) error {
 	case errors.Is(err, services.ErrInvalidEmbed):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", err.Error())
+	case errors.Is(err, services.ErrSpoilerOnEmbedAttachment):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", spoilerOnEmbedAttachmentDetail)
 	case errors.Is(err, services.ErrMessageNotFound):
 		return utils.SendProblem(c, baseURL, http.StatusNotFound,
 			"not-found", "Recurso não encontrado",
@@ -578,6 +581,10 @@ func parseEmbedsField(raw string) ([]services.EmbedInput, error) {
 // spoilerAttachmentsDetail é o detail do 400 de spoiler_attachments inválido.
 const spoilerAttachmentsDetail = "campo spoiler_attachments deve ser um array JSON de índices (a partir de 0) dos attachments enviados"
 
+// spoilerOnEmbedAttachmentDetail é o detail do 400 de spoiler_attachments que
+// marca um attachment usado como mídia de embed.
+const spoilerOnEmbedAttachmentDetail = "spoiler_attachments não pode marcar um attachment usado como image ou thumbnail de embed (attachment_name)"
+
 // errInvalidSpoilerAttachments indica um spoiler_attachments que não é um
 // array JSON de inteiros ou que aponta para um attachment não enviado.
 var errInvalidSpoilerAttachments = errors.New("spoiler_attachments inválido")
@@ -593,17 +600,19 @@ func applySpoilerAttachmentsField(raw string, attachments []services.AttachmentI
 	if raw == "" || raw == "null" {
 		return nil
 	}
-	var indexes []int
+	// Ponteiros porque o json decodifica um item null de []int como 0, o que
+	// marcaria o primeiro attachment em vez de rejeitar o campo.
+	var indexes []*int
 	if err := json.Unmarshal([]byte(raw), &indexes); err != nil {
 		return errInvalidSpoilerAttachments
 	}
 	for _, index := range indexes {
-		if index < 0 || index >= len(attachments) {
+		if index == nil || *index < 0 || *index >= len(attachments) {
 			return errInvalidSpoilerAttachments
 		}
 	}
 	for _, index := range indexes {
-		attachments[index].Spoiler = true
+		attachments[*index].Spoiler = true
 	}
 	return nil
 }
