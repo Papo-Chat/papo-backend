@@ -55,6 +55,13 @@ func validateTurnSecret(cfg *config.Config) error {
 	return nil
 }
 
+// validatePublicURL valida PUBLIC_URL quando definida: um endereço inválido
+// faria o push levar um endereço que o app não reconhece.
+func validatePublicURL(cfg *config.Config) error {
+	_, err := config.NormalizePublicURL(cfg.PublicURL)
+	return err
+}
+
 func main() {
 	cfg := config.LoadConfig()
 
@@ -62,6 +69,9 @@ func main() {
 		utils.Fatal(err.Error())
 	}
 	if err := validateTurnSecret(cfg); err != nil {
+		utils.Fatal(err.Error())
+	}
+	if err := validatePublicURL(cfg); err != nil {
 		utils.Fatal(err.Error())
 	}
 

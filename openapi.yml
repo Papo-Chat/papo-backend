@@ -902,6 +902,23 @@ paths:
         (`push-app-unsupported`), com os apps aceitos no `detail`: o servidor
         não consegue enviar push a esse dispositivo. O `DELETE` não valida o
         app.
+
+        Dados (`data`) de cada push de mensagem, todos texto:
+        - sempre: `type` (`message`), `message_id`, `channel_id` e, quando
+          há, `notification_id`;
+        - quem escreveu: `author_id` (usuário) ou `webhook_id` (webhook);
+          `author_avatar_url`, quando há imagem;
+        - com `PUBLIC_URL` definida e `PUSH_PREVIEW` `full` ou `generic`:
+          `server_url` (o `PUBLIC_URL` normalizado) e `recipient_id` (o
+          usuário que recebe), sempre juntos, `server_name` (até 128 bytes),
+          `channel_type`, `channel_name` (até 128 bytes; ausente em `dm`),
+          `author_name` (apelido ou nome, até 256 bytes) e, em
+          `author_avatar_url`, a URL pública completa da imagem
+          (`<server_url>/users/<id>/avatar?v=<versão>`,
+          `<server_url>/webhooks/<id>/avatar` ou a URL externa do autor do
+          webhook). Sem isso, `author_avatar_url` é o caminho relativo
+          `/webhooks/<id>/avatar` ou a URL externa, e só em webhooks.
+        O texto do corpo é cortado para a mensagem caber no limite do FCM.
       requestBody:
         required: true
         content:

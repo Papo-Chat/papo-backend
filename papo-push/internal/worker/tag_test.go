@@ -11,7 +11,7 @@ import (
 func TestBuildMessageTag(t *testing.T) {
 	payload := models.PushJobPayload{Type: "message", MessageID: "m1", ChannelID: "c1", Author: "Ana", Preview: "oi"}
 	for _, preview := range []string{"full", "generic", "hidden"} {
-		if got := buildMessage(payload, preview).Tag; got != "papo:c1:m1" {
+		if got := buildMessage(payload, preview, "").Tag; got != "papo:c1:m1" {
 			t.Fatalf("prévia %s: tag = %q, esperado papo:c1:m1", preview, got)
 		}
 	}
@@ -19,7 +19,7 @@ func TestBuildMessageTag(t *testing.T) {
 		{Type: "message", MessageID: "m1", Author: "Ana"},
 		{Type: "message", ChannelID: "c1", Author: "Ana"},
 	} {
-		if got := buildMessage(p, "full").Tag; got != "" {
+		if got := buildMessage(p, "full", "").Tag; got != "" {
 			t.Fatalf("payload %+v: tag = %q, esperado vazia", p, got)
 		}
 	}

@@ -15,7 +15,10 @@ type Message struct {
 	// não têm row de notificação). "author_id" (mensagem de usuário) ou
 	// "webhook_id" e "author_avatar_url" (mensagem de webhook) dizem quem
 	// escreveu, para o app buscar a imagem pública do autor; só vão quando o
-	// job os tem.
+	// job os tem. Com o contexto de exibição (PUBLIC_URL no backend, modos
+	// full e generic) vão também server_url, recipient_id, server_name,
+	// channel_type, channel_name e author_name, e author_avatar_url é a URL
+	// completa.
 	Data map[string]string
 	// Tag marca a notificação no aparelho com a conversa e a mensagem
 	// ("papo:<channel_id>:<message_id>"), para o app achar e tirar as

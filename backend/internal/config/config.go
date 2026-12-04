@@ -110,6 +110,11 @@ type Config struct {
 	PushMaxAttempts    int
 	PushRequestTimeout time.Duration
 	PushPreview        string
+	// PublicURL é o endereço público da API (PUBLIC_URL), como os clientes o
+	// digitam ao adicionar o servidor. Com ele o push leva o endereço do
+	// servidor, os nomes de exibição e a URL pública da imagem do autor;
+	// vazio, o push sai como antes. Leia o valor por NormalizePublicURL.
+	PublicURL string
 }
 
 var (
@@ -210,6 +215,7 @@ func LoadConfig() *Config {
 		PushMaxAttempts:    getEnvInt("PUSH_MAX_ATTEMPTS", 8),
 		PushRequestTimeout: time.Duration(getEnvInt("PUSH_REQUEST_TIMEOUT", 5)) * time.Second,
 		PushPreview:        getEnv("PUSH_PREVIEW", "full"),
+		PublicURL:          strings.TrimSpace(getEnv("PUBLIC_URL", "")),
 	})
 
 	return configInstance.Load()

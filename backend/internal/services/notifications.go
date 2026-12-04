@@ -87,15 +87,22 @@ func truncateNotificationContent(content string) string {
 // (JSONB). O papo-push usa `author` como título e `preview` (truncado) para
 // montar o corpo conforme PUSH_PREVIEW (full/generic/hidden). Quem escreveu vai
 // pelos ids de [message]: o usuário, ou o webhook e o avatar_url do autor
-// externo, para o app buscar a imagem pública do autor.
-func buildPushJobPayload(notificationID *string, message models.Message, author string, content string) string {
+// externo, para o app buscar a imagem pública do autor. [pc] leva o contexto
+// de exibição (vazio sem PUBLIC_URL).
+func buildPushJobPayload(notificationID *string, message models.Message, author string, content string, pc pushContext) string {
 	payload := models.PushJobPayload{
-		Type:           "message",
-		NotificationID: notificationID,
-		MessageID:      message.ID,
-		ChannelID:      message.ChannelID,
-		Author:         author,
-		Preview:        truncateNotificationContent(content),
+		Type:                  "message",
+		NotificationID:        notificationID,
+		MessageID:             message.ID,
+		ChannelID:             message.ChannelID,
+		Author:                author,
+		Preview:               truncateNotificationContent(content),
+		ServerURL:             pc.ServerURL,
+		ServerName:            pc.ServerName,
+		ChannelType:           pc.ChannelType,
+		ChannelName:           pc.ChannelName,
+		AuthorName:            pc.AuthorName,
+		AuthorAvatarPublicURL: pc.AuthorAvatarURL,
 	}
 	if message.WebhookID != nil && *message.WebhookID != "" {
 		payload.WebhookID = *message.WebhookID
@@ -305,8 +312,10 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 	}
 	pushContent := content
 	isDirectMessage := false
-	if channel, err := storage.GetChannelByID(ctx, message.ChannelID); err == nil {
-		isDirectMessage = channel.Type == "dm"
+	var channel *models.Channel
+	if found, err := storage.GetChannelByID(ctx, message.ChannelID); err == nil {
+		channel = &found
+		isDirectMessage = found.Type == "dm"
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		utils.Errorf("request_id=%s notificações: falha ao buscar canal %s: %v", requestID, message.ChannelID, err)
 	}
@@ -357,13 +366,15 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 
 	// Nome do autor para o título da notificação push (payload mínimo).
 	authorUsername := ""
+	var author *models.User
 	if authorID != "" {
-		author, err := storage.GetUserByID(ctx, authorID)
+		found, err := storage.GetUserByID(ctx, authorID)
 		if err != nil {
 			utils.Errorf("request_id=%s notificações: falha ao buscar o autor %s: %v",
 				requestID, authorID, err)
 		} else {
-			authorUsername = author.Username
+			author = &found
+			authorUsername = found.Username
 		}
 	}
 
@@ -372,6 +383,21 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 	// webhook) em vez de um remetente vazio.
 	if authorID == "" && message.ExternalAuthor != nil {
 		authorUsername = message.ExternalAuthor.Name
+	}
+
+	// Contexto de exibição do push (nomes e imagem do autor), só com o push
+	// ligado e PUBLIC_URL definida.
+	var pc pushContext
+	if cfg.UseFCMRelay && len(candidates) > 0 {
+		if publicURL, err := config.NormalizePublicURL(cfg.PublicURL); err == nil && publicURL != "" {
+			var server *models.Server
+			if found, err := storage.GetServer(ctx); err == nil {
+				server = &found
+			} else {
+				utils.Errorf("request_id=%s notificações: falha ao buscar o servidor: %v", requestID, err)
+			}
+			pc = buildPushContext(publicURL, server, channel, message, author)
+		}
 	}
 
 	// Filtra os candidatos pelos leitores do canal (mesma regra do
@@ -432,7 +458,7 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 			if cfg.UseFCMRelay {
 				notificationID = &notification.ID
 
-				payload := buildPushJobPayload(notificationID, message, authorUsername, pushContent)
+				payload := buildPushJobPayload(notificationID, message, authorUsername, pushContent, pc)
 				if err := storage.CreatePushJobInTx(tx, ctx, candidate.UserID, notificationID, payload); err != nil {
 					utils.Errorf("request_id=%s notificações: falha ao gravar o job de push do usuário %s: %v",
 						requestID, candidate.UserID, err)
@@ -457,7 +483,7 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 
 			if cfg.UseFCMRelay {
 				notificationID = &ephemeralID
-				payload := buildPushJobPayload(notificationID, message, authorUsername, pushContent)
+				payload := buildPushJobPayload(notificationID, message, authorUsername, pushContent, pc)
 				if err := storage.CreatePushJob(ctx, candidate.UserID, notificationID, payload); err != nil {
 					utils.Errorf("request_id=%s notificações: falha ao gravar o job de push do usuário %s: %v",
 						requestID, candidate.UserID, err)

@@ -271,6 +271,10 @@ PUSH_FCM_CREDENTIALS=/etc/papo/papo-mobile.json
 #PUSH_FCM_RELAY_TOKENS=meu-fork-123=troque-este-token
 #O backend recusa (400 push-app-unsupported) o registro de um app sem credencial.
 #PUSH_PROVIDERS, PUSH_PROVIDER_* e FCM_RELAY_URL/FCM_RELAY_TOKEN não são mais usados.
+#Endereço público da API, como os clientes o digitam ao adicionar o servidor. Com ele (e PUSH_PREVIEW full ou generic)
+#o push leva o endereço, os nomes do servidor, do canal e de quem escreveu e a URL pública da imagem do autor, para o
+#app montar a notificação com a conta bloqueada. Vazio: o push sai como antes. Reinicie o papo-server e o papo-push.
+#PUBLIC_URL=https://api.papo.com
 ```
 
 ## API
