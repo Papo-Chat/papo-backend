@@ -7450,6 +7450,9 @@ func TestCreateServerHandlerSuccess(t *testing.T) {
 	if stored.Name != name {
 		t.Errorf("esperava name %q persistido, obtive %q", name, stored.Name)
 	}
+	if !stored.PublicServer {
+		t.Error("sem o campo public, o servidor deve ser público")
+	}
 	if stored.OwnerID == nil || *stored.OwnerID != owner.ID {
 		t.Errorf("esperava owner_id %s persistido, obtive %v", owner.ID, stored.OwnerID)
 	}
@@ -7547,12 +7550,15 @@ func TestCreateServerHandlerInvalidInput(t *testing.T) {
 
 	cases := []struct {
 		name string
-		body map[string]string
+		body map[string]any
 	}{
-		{"nome ausente", map[string]string{"icon_format": "PNG"}},
-		{"nome acima de 32 caracteres", map[string]string{"name": strings.Repeat("a", 33)}},
-		{"ícone com base64 inválido", map[string]string{"name": "srv_" + randHex(4), "icon_blob": "!!!nao-e-base64!!!", "icon_format": "PNG"}},
-		{"ícone não corresponde ao formato", map[string]string{"name": "srv_" + randHex(4), "icon_blob": validIcon, "icon_format": "GIF"}},
+		{"nome ausente", map[string]any{"icon_format": "PNG"}},
+		{"nome acima de 32 caracteres", map[string]any{"name": strings.Repeat("a", 33)}},
+		{"ícone com base64 inválido", map[string]any{"name": "srv_" + randHex(4), "icon_blob": "!!!nao-e-base64!!!", "icon_format": "PNG"}},
+		{"ícone não corresponde ao formato", map[string]any{"name": "srv_" + randHex(4), "icon_blob": validIcon, "icon_format": "GIF"}},
+		{"privado sem senha", map[string]any{"name": "srv", "public": false}},
+		{"privado com senha vazia", map[string]any{"name": "srv", "public": false, "password": ""}},
+		{"senha acima do limite do login", map[string]any{"name": "srv", "public": false, "password": "A!" + strings.Repeat("a", config.LoadConfig().MaxPasswordLength-1)}},
 	}
 
 	for _, tc := range cases {

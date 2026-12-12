@@ -3510,6 +3510,7 @@ components:
           description: Senha do servidor, precisa ter no mínimo 8 caracteres, 1 letra maíscula + 1 caractere especial; obrigatória quando public=false
         public:
           type: boolean
+          default: true
           description: Servidor público; ausente significa público (default do schema)
 
     CreateServerResponse:
