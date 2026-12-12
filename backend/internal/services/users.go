@@ -556,28 +556,18 @@ func UpdateStatus(ctx context.Context, userID string, status *string) error {
 	return nil
 }
 
-// BanUser altera o estado de banimento global do usuário alvo (users.banned).
-// O usuário banido não pode voltar a autenticar, inclusive pelo mesmo IP
-// (README). A autorização (dono de servidor ou manage_server) é feita no
-// middleware antes de chegar aqui.
-// Retorna ErrUserNotFound quando o usuário não existe.
-func BanUser(ctx context.Context, actorID, targetID string, banState bool) error {
+// BanUser altera o banimento e devolve as contas a desconectar.
+func BanUser(ctx context.Context, actorID, targetID string, banState bool) ([]string, error) {
 	if targetID == "" {
-		return ErrUserNotFound
+		return nil, ErrUserNotFound
 	}
 
-	userOwner, err := storage.SetUserBanned(ctx, targetID, banState)
-	if err != nil {
-		if errors.Is(err, storage.ErrNotFound) {
-			return ErrUserNotFound
-		}
-		if errors.Is(err, ErrServerOwner) {
-			return ErrServerOwner
-		}
-		return fmt.Errorf("falha ao alterar o estado de banimento do usuário: %w", err)
-	}
-	if userOwner {
-		return ErrServerOwner
+	ids, err := storage.SetUserBanned(ctx, targetID, banState)
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		return nil, ErrUserNotFound
+	case err != nil:
+		return nil, fmt.Errorf("falha ao alterar o estado de banimento do usuário: %w", err)
 	}
 
 	action := ActionUserBan
@@ -593,7 +583,7 @@ func BanUser(ctx context.Context, actorID, targetID string, banState bool) error
 		Metadata:     map[string]any{"banned": banState},
 	})
 
-	return nil
+	return ids, nil
 }
 
 // ResetUserPassword marca o próprio usuário para a próxima troca de senha.

@@ -1017,18 +1017,21 @@ func TestBanRouteOwnerBansUser(t *testing.T) {
 // banimento.
 func TestBanRouteOwnerUnbansUser(t *testing.T) {
 	e := newApp()
-	ownerID, ownerToken := ownerTokenFor(t, e)
-	// O teste usa o mesmo IP remoto por padrão para todas as requisições;
-	// mantenha o dono em outro IP para que o banimento do alvo não revogue
-	// também a sessão usada para validar o unban.
-	if err := storage.UpdateUserLastIP(context.Background(), ownerID, "203.0.113.11"); err != nil {
-		t.Fatalf("falha ao configurar IP do dono: %v", err)
-	}
+	_, ownerToken := ownerTokenFor(t, e)
 	targetID, _ := registerAndLogin(t, e)
 	cleanupBan(t, targetID)
 
+	conn := openEventSocket(t, e, ownerToken)
 	if rec := do(t, e, http.MethodPut, "/users/"+targetID+"/ban", newBanBody(targetID, true), authCookie(ownerToken)); rec.Code != http.StatusOK {
 		t.Fatalf("ban: esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+
+	// O dono continua conectado e pode desbanir pelo mesmo IP.
+	if err := conn.WriteJSON(map[string]string{"type": "heartbeat"}); err != nil {
+		t.Fatal(err)
+	}
+	if data := readWSMessage(t, conn); !bytes.Contains(data, []byte(`"heartbeat_ack"`)) {
+		t.Fatalf("esperava heartbeat_ack, obtive %s", data)
 	}
 
 	rec := do(t, e, http.MethodPut, "/users/"+targetID+"/ban", newBanBody(targetID, false), authCookie(ownerToken))
@@ -1051,17 +1054,33 @@ func TestBanRouteWithManageServerRole(t *testing.T) {
 	e := newApp()
 	ownerID, _ := registerAndLogin(t, e)
 	actorID, actorToken := registerAndLogin(t, e)
-	targetID, _ := registerAndLogin(t, e)
+	targetID, targetToken := registerAndLogin(t, e)
 	cleanupBan(t, targetID)
 
 	createServerFor(t, ownerID)
 	role := createRoleFor(t, models.RolePermissions{ManageServer: true})
 	assignRoleToUser(t, actorID, role.ID)
+	assignRoleToUser(t, targetID, role.ID) // A isenção não vale para o alvo direto.
 
+	memberID, memberToken := registerAndLogin(t, e)
+	conn := openEventSocket(t, e, memberToken)
 	rec := do(t, e, http.MethodPut, "/users/"+targetID+"/ban", newBanBody(targetID, true), authCookie(actorToken))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	if err := storage.CheckUserConnection(testCtx(), actorID, utils.HashToken(actorToken)); err != nil {
+		t.Fatalf("sessão de quem baniu: %v", err)
+	}
+	if err := storage.CheckUserConnection(testCtx(), targetID, utils.HashToken(targetToken)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("a sessão do alvo deveria ser revogada, obtive %v", err)
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("a sessão do membro do mesmo IP deveria ser revogada, obtive %v", err)
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); !ws.IsCloseError(err, ws.CloseNormalClosure) {
+		t.Fatalf("esperava o fechamento do websocket do membro, obtive %v", err)
 	}
 }
 
@@ -5358,11 +5377,15 @@ func TestLoginHandlerBannedIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
+	username, password := newRandomUsername(), newRandomPassword()
+	if _, err := services.Register(testCtx(), username, password, ip); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
-	body, _ := json.Marshal(map[string]string{"username": newRandomUsername(), "password": newRandomPassword()})
+	body, _ := json.Marshal(map[string]string{"username": username, "password": password})
 	c := newContext(t, http.MethodPost, "/auth/login", body, ip)
 	rec := recorder(c)
 
@@ -9703,24 +9726,42 @@ func TestLoginServerHandlerServerNotFound(t *testing.T) {
 	assertProblem(t, rec, http.StatusNotFound, "not-found", "Recurso não encontrado", "servidor não encontrado")
 }
 
-func TestLoginServerHandlerBannedIP(t *testing.T) {
-	ip := newRandomIP()
-	bannedUser, _, err := storage.CreateUser(testCtx(), newRandomUsername(), "hash_"+randHex(8), ip)
+func TestPrivateServerLoginFromBannedIP(t *testing.T) {
+	removeAllServersTest(t)
+	t.Cleanup(func() { removeAllServersTest(t) })
+	ip, password := newRandomIP(), newRandomPassword()
+	owner, err := services.Register(testCtx(), newRandomUsername(), password, ip)
 	if err != nil {
-		t.Fatalf("falha ao criar usuário para banir: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
-		t.Fatalf("falha ao banir usuário: %v", err)
+	serverPassword := newRandomPassword()
+	if _, err := services.CreateServerWithIcon(testCtx(), "srv", "", "", false, &serverPassword, &owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	target, err := services.Register(testCtx(), newRandomUsername(), password, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := services.BanUser(testCtx(), owner.ID, target.ID, true); err != nil {
+		t.Fatal(err)
 	}
 
-	body, _ := json.Marshal(map[string]string{"server_password": "qualquer_senha"})
+	body, _ := json.Marshal(map[string]string{"server_password": serverPassword})
 	c := newContext(t, http.MethodPost, "/auth/login_server", body, ip)
-	rec := recorder(c)
-
-	if err := LoginServerHandler(testBaseURL, c); err != nil {
-		t.Fatalf("LoginServerHandler retornou erro: %v", err)
+	if err := LoginServerHandler(testBaseURL, c); err != nil || recorder(c).Code != http.StatusNoContent {
+		t.Fatalf("login_server: %v %s", err, recorder(c).Body.String())
 	}
-	assertProblem(t, rec, http.StatusForbidden, "banned", "Usuário banido", "o IP informado já foi usado por um usuário banido")
+	token := authCookieFromResponse(t, recorder(c))
+	body, _ = json.Marshal(map[string]string{"username": owner.Username, "password": password})
+	c = newContextWithAuthCookie(t, http.MethodPost, "/auth/login", body, ip, token)
+	if err := LoginHandler(testBaseURL, c); err != nil || recorder(c).Code != http.StatusOK {
+		t.Fatalf("login do dono: %v %s", err, recorder(c).Body.String())
+	}
+	body, _ = json.Marshal(map[string]string{"username": newRandomUsername(), "password": password})
+	c = newContextWithAuthCookie(t, http.MethodPost, "/auth/register", body, ip, token)
+	if err := RegisterHandler(testBaseURL, c); err != nil || recorder(c).Code != http.StatusForbidden {
+		t.Fatalf("cadastro no IP bloqueado: %v %s", err, recorder(c).Body.String())
+	}
 }
 
 func TestRegisterHandlerServerAccessRequired(t *testing.T) {

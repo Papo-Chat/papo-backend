@@ -129,6 +129,7 @@ paths:
     post:
       tags: [Auth]
       summary: Valida a senha do servidor e define o cookie Auth com token temporário (30min)
+      description: O bloqueio por IP é verificado no login e no cadastro.
       security: []
       requestBody:
         required: true
@@ -151,8 +152,6 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Error'
-        '403':
-          $ref: '#/components/responses/Banned'
         '404':
           $ref: '#/components/responses/NotFound'
         '500':
@@ -830,6 +829,10 @@ paths:
         revogadas imediatamente e suas conexões WebSocket são encerradas.
         Cookies de sessão remanescentes são rejeitados e expirados na próxima
         requisição autenticada. O usuário banido não pode realizar novo login.
+        As outras contas com o mesmo último IP também perdem suas sessões e
+        conexões WebSocket. O IP fica bloqueado para cadastro e login. O dono
+        e quem tem `manage_server` mantêm suas sessões e podem entrar pelo
+        mesmo IP. A exceção não se aplica à conta banida diretamente.
         Desbanir não reativa sessões antigas; é necessário autenticar novamente.
       parameters:
         - $ref: '#/components/parameters/UserId'

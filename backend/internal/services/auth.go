@@ -17,7 +17,7 @@ var (
 	ErrInvalidInput         = errors.New("campo ausente ou inválido")
 	ErrUsernameTaken        = errors.New("username já existe")
 	ErrBannedIP             = errors.New("usuário banido")
-	ErrServerOwner          = errors.New("usuário é dono do servidor")
+	ErrServerOwner          = storage.ErrServerOwner
 	ErrInvalidCredentials   = errors.New("credenciais inválidas")
 	ErrUserNotFound         = errors.New("usuário não encontrado")
 	ErrServerAccessRequired = errors.New("autorização temporária de acesso ao servidor ausente ou inválida")
@@ -76,8 +76,8 @@ func Register(ctx context.Context, username, password, ip string) (models.User, 
 }
 
 // Login autentica um usuário por username e senha.
-// Recusa o acesso quando o IP já foi usado por um usuário banido ou quando
-// o próprio usuário está banido.
+// O bloqueio por IP poupa a administração. O banimento da própria conta
+// vale mesmo quando ela tem manage_server.
 // Usuário inexistente e senha incorreta retornam o mesmo erro, para não
 // revelar qual dos dois falhou.
 // O usuário retornado não contém o password_hash.
@@ -93,14 +93,6 @@ func Login(ctx context.Context, username, password, ip string) (models.User, err
 		return models.User{}, ErrInvalidInput
 	}
 
-	banned, err := storage.HasBannedUserByIP(ctx, ip)
-	if err != nil {
-		return models.User{}, err
-	}
-	if banned {
-		return models.User{}, ErrBannedIP
-	}
-
 	user, err := storage.GetUserByUsername(ctx, username)
 	if err != nil {
 		return models.User{}, ErrInvalidCredentials
@@ -114,6 +106,20 @@ func Login(ctx context.Context, username, password, ip string) (models.User, err
 		return models.User{}, ErrInvalidCredentials
 	}
 
+	blocked, err := storage.HasBannedUserByIP(ctx, ip)
+	if err != nil {
+		return models.User{}, err
+	}
+	if blocked {
+		admin, err := storage.CanManageServer(ctx, user.ID)
+		if err != nil {
+			return models.User{}, err
+		}
+		if !admin {
+			return models.User{}, ErrBannedIP
+		}
+	}
+
 	if err := storage.UpdateUserLastIP(ctx, user.ID, ip); err != nil {
 		return models.User{}, fmt.Errorf("falha ao atualizar last_ip do usuário: %w", err)
 	}
@@ -124,26 +130,13 @@ func Login(ctx context.Context, username, password, ip string) (models.User, err
 	return user, nil
 }
 
-// LoginServer valida a senha do servidor e sinaliza sucesso, para que o
-// handler emita a autorização temporária. Servidores públicos não têm senha,
-// então a validação é pulada.
-// Retorna ErrInvalidInput quando a senha está vazia ou acima do tamanho
-// máximo, ErrBannedIP quando o IP foi usado por um usuário banido,
-// ErrServerNotFound quando o servidor ainda não existe e
-// ErrInvalidCredentials quando a senha do servidor não confere.
-func LoginServer(ctx context.Context, serverPassword, ip string) error {
+// LoginServer só valida a senha do servidor. O bloqueio por IP é verificado
+// no cadastro e no login, quando já é possível identificar a administração.
+func LoginServer(ctx context.Context, serverPassword string) error {
 	cfg := config.LoadConfig()
 
 	if serverPassword == "" || utf8.RuneCountInString(serverPassword) > cfg.MaxPasswordLength {
 		return ErrInvalidInput
-	}
-
-	banned, err := storage.HasBannedUserByIP(ctx, ip)
-	if err != nil {
-		return err
-	}
-	if banned {
-		return ErrBannedIP
 	}
 
 	server, err := storage.GetServerWithPasswordHash(ctx)
