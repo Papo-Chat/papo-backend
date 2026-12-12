@@ -311,7 +311,7 @@ func TestOperationCreatesAuditLog(t *testing.T) {
 	}
 
 	// user.ban
-	if err := BanUser(testCtx(), actor, target.ID, true); err != nil {
+	if _, err := BanUser(testCtx(), actor, target.ID, true); err != nil {
 		t.Fatalf("BanUser: %v", err)
 	}
 	logs := fetchAuditLogs(t, "action = $1 AND actor_id = $2", ActionUserBan, actor)
