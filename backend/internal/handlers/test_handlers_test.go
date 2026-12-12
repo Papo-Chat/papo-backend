@@ -975,7 +975,7 @@ func ownerTokenFor(t *testing.T, e *echo.Echo) (string, string) {
 func cleanupBan(t *testing.T, userID string) {
 	t.Helper()
 	t.Cleanup(func() {
-		if _, err := storage.SetUserBanned(context.Background(), userID, false); err != nil {
+		if _, err := storage.SetUserBanned(context.Background(), userID, false, false); err != nil {
 			t.Errorf("falha ao desbanir usuário no cleanup: %v", err)
 		}
 	})
@@ -1082,6 +1082,34 @@ func TestBanRouteWithManageServerRole(t *testing.T) {
 	if _, _, err := conn.ReadMessage(); !ws.IsCloseError(err, ws.CloseNormalClosure) {
 		t.Fatalf("esperava o fechamento do websocket do membro, obtive %v", err)
 	}
+}
+
+func TestBanRouteAccountOnly(t *testing.T) {
+	e := newApp()
+	_, ownerToken := ownerTokenFor(t, e)
+	targetID, targetToken := registerAndLogin(t, e)
+	cleanupBan(t, targetID)
+	memberID, memberToken := registerAndLogin(t, e)
+	conn := openEventSocket(t, e, targetToken)
+
+	path := "/users/" + targetID + "/ban"
+	body := []byte(`{"ban_state":true,"ban_ip":false}`)
+	rec := do(t, e, http.MethodPut, path, body, authCookie(ownerToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ban: %d %s", rec.Code, rec.Body.String())
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); !ws.IsCloseError(err, ws.CloseNormalClosure) {
+		t.Fatalf("esperava o fechamento do websocket do alvo, obtive %v", err)
+	}
+	banned, err := storage.IsUserBanned(testCtx(), targetID)
+	if err != nil || !banned {
+		t.Fatalf("banimento da conta: banned=%v err=%v", banned, err)
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); err != nil {
+		t.Fatalf("sessão do membro do mesmo IP: %v", err)
+	}
+	registerAndLogin(t, e) // O IP continua livre para cadastro e login.
 }
 
 // TestBanRouteForbiddenWithoutPermission garante que um usuário sem servidor
@@ -5149,7 +5177,7 @@ func TestRegisterHandlerBannedIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -5357,7 +5385,7 @@ func TestLoginHandlerBannedUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), user.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), user.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -5381,7 +5409,7 @@ func TestLoginHandlerBannedIP(t *testing.T) {
 	if _, err := services.Register(testCtx(), username, password, ip); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -9742,7 +9770,7 @@ func TestPrivateServerLoginFromBannedIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := services.BanUser(testCtx(), owner.ID, target.ID, true); err != nil {
+	if _, err := services.BanUser(testCtx(), owner.ID, target.ID, true, true); err != nil {
 		t.Fatal(err)
 	}
 

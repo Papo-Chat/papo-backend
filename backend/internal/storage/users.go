@@ -418,14 +418,14 @@ func usersBlockedByIP(ctx context.Context, tx *sql.Tx, targetID, ip string) ([]s
 	return ids, rows.Err()
 }
 
-// HasBannedUserByIP indica se existe algum usuário banido cujo último IP de conexão é o informado.
+// HasBannedUserByIP indica se algum banimento inclui o IP informado.
 func HasBannedUserByIP(ctx context.Context, ip string) (bool, error) {
 	if ip == "" {
 		return false, nil
 	}
 	var exists bool
 	err := GetDB().QueryRowContext(ctx,
-		"SELECT EXISTS (SELECT 1 FROM users WHERE banned = TRUE AND last_ip = $1)",
+		"SELECT EXISTS (SELECT 1 FROM users WHERE banned AND ban_ip AND last_ip = $1)",
 		ip,
 	).Scan(&exists)
 	if err != nil {
@@ -440,7 +440,7 @@ var ErrServerOwner = errors.New("usuário é dono do servidor")
 
 // SetUserBanned devolve as contas cujas conexões WebSocket devem ser
 // encerradas depois do commit. Desbanir não reativa sessões antigas.
-func SetUserBanned(ctx context.Context, id string, banned bool) ([]string, error) {
+func SetUserBanned(ctx context.Context, id string, banned, banIP bool) ([]string, error) {
 	owner, err := UserOwnsAnyServer(ctx, id)
 	if err != nil {
 		return nil, err
@@ -457,8 +457,8 @@ func SetUserBanned(ctx context.Context, id string, banned bool) ([]string, error
 
 	var ip sql.NullString
 	err = tx.QueryRowContext(ctx,
-		"UPDATE users SET banned = $2 WHERE id = $1 RETURNING id, last_ip",
-		id, banned,
+		"UPDATE users SET banned = $2, ban_ip = $3 WHERE id = $1 RETURNING id, last_ip",
+		id, banned, banned && banIP,
 	).Scan(&id, &ip)
 	if err != nil {
 		return nil, mapStorageError(err)
@@ -467,7 +467,7 @@ func SetUserBanned(ctx context.Context, id string, banned bool) ([]string, error
 	var ids []string
 	if banned {
 		ids = []string{id}
-		if ip.String != "" {
+		if banIP && ip.String != "" {
 			others, err := usersBlockedByIP(ctx, tx, id, ip.String)
 			if err != nil {
 				return nil, err

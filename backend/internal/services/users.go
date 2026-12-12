@@ -557,12 +557,12 @@ func UpdateStatus(ctx context.Context, userID string, status *string) error {
 }
 
 // BanUser altera o banimento e devolve as contas a desconectar.
-func BanUser(ctx context.Context, actorID, targetID string, banState bool) ([]string, error) {
+func BanUser(ctx context.Context, actorID, targetID string, banState, banIP bool) ([]string, error) {
 	if targetID == "" {
 		return nil, ErrUserNotFound
 	}
 
-	ids, err := storage.SetUserBanned(ctx, targetID, banState)
+	ids, err := storage.SetUserBanned(ctx, targetID, banState, banIP)
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
 		return nil, ErrUserNotFound
@@ -580,7 +580,7 @@ func BanUser(ctx context.Context, actorID, targetID string, banState bool) ([]st
 		EntityType:   EntityUser,
 		EntityID:     &targetID,
 		TargetUserID: &targetID,
-		Metadata:     map[string]any{"banned": banState},
+		Metadata:     map[string]any{"banned": banState, "ban_ip": banState && banIP},
 	})
 
 	return ids, nil

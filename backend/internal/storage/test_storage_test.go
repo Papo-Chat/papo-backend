@@ -792,7 +792,7 @@ func TestUpdateUserLastIP(t *testing.T) {
 func TestSetUserBanned(t *testing.T) {
 	user := newTestUser(t)
 
-	if _, err := SetUserBanned(testCtx(), user.ID, true); err != nil {
+	if _, err := SetUserBanned(testCtx(), user.ID, true, true); err != nil {
 		t.Fatalf("SetUserBanned(true) retornou erro: %v", err)
 	}
 	got, err := GetUserByID(testCtx(), user.ID)
@@ -803,7 +803,7 @@ func TestSetUserBanned(t *testing.T) {
 		t.Error("esperava banned = true")
 	}
 
-	if _, err := SetUserBanned(testCtx(), user.ID, false); err != nil {
+	if _, err := SetUserBanned(testCtx(), user.ID, false, false); err != nil {
 		t.Fatalf("SetUserBanned(false) retornou erro: %v", err)
 	}
 	got, err = GetUserByID(testCtx(), user.ID)
@@ -814,7 +814,7 @@ func TestSetUserBanned(t *testing.T) {
 		t.Error("esperava banned = false")
 	}
 
-	if _, err := SetUserBanned(testCtx(), randUUID(), true); !errors.Is(err, ErrNotFound) {
+	if _, err := SetUserBanned(testCtx(), randUUID(), true, true); !errors.Is(err, ErrNotFound) {
 		t.Errorf("esperava ErrNotFound para id inexistente, obtive %v", err)
 	}
 }

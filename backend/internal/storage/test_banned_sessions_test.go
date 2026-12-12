@@ -54,7 +54,7 @@ func TestSetUserBannedRevokesOtherSessionsWithSameIP(t *testing.T) {
 		}
 	}
 
-	if _, err := SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	if _, err := SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("SetUserBanned: %v", err)
 	}
 	for _, user := range []models.User{bannedUser, altUser} {
@@ -86,7 +86,7 @@ func TestSetUserBannedWithoutIPDoesNotRevokeOtherUsers(t *testing.T) {
 	if _, err := CreateUserConnection(testCtx(), randUUID(), otherUser.ID, "hash_"+randHex(32), time.Now()); err != nil {
 		t.Fatalf("CreateUserConnection: %v", err)
 	}
-	if _, err := SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	if _, err := SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("SetUserBanned: %v", err)
 	}
 	conns, err := ListUserConnections(testCtx(), otherUser.ID)

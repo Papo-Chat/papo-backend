@@ -690,7 +690,7 @@ func TestRegisterBannedIP(t *testing.T) {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
 
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -816,7 +816,7 @@ func TestLoginBannedUser(t *testing.T) {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
 
-	if _, err := storage.SetUserBanned(testCtx(), user.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), user.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -848,7 +848,7 @@ func TestLoginBannedIP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := BanUser(testCtx(), owner, member.ID, true); err != nil {
+	if _, err := BanUser(testCtx(), owner, member.ID, true, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Login(testCtx(), admin.Username, password, ip); err != nil {
@@ -2196,7 +2196,7 @@ func TestBanUser(t *testing.T) {
 		t.Fatalf("falha ao criar sessão antes do banimento: %v", err)
 	}
 
-	if _, err := BanUser(testCtx(), testActorID(), user.ID, true); err != nil {
+	if _, err := BanUser(testCtx(), testActorID(), user.ID, true, false); err != nil {
 		t.Fatalf("BanUser(true) retornou erro: %v", err)
 	}
 	stored, err := storage.GetUserByID(testCtx(), user.ID)
@@ -2213,7 +2213,7 @@ func TestBanUser(t *testing.T) {
 		t.Fatalf("usuário banido não deveria autenticar novamente, obtive %v", err)
 	}
 
-	if _, err := BanUser(testCtx(), testActorID(), user.ID, false); err != nil {
+	if _, err := BanUser(testCtx(), testActorID(), user.ID, false, false); err != nil {
 		t.Fatalf("BanUser(false) retornou erro: %v", err)
 	}
 	stored, err = storage.GetUserByID(testCtx(), user.ID)
@@ -2248,7 +2248,7 @@ func TestBanServerOwner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateServerWithIcon retornou erro: %v", err)
 	}
-	_, err = BanUser(testCtx(), testActorID(), owner.ID, true)
+	_, err = BanUser(testCtx(), testActorID(), owner.ID, true, true)
 
 	if !errors.Is(err, ErrServerOwner) {
 		t.Errorf("esperava ErrServerOwner para tentar banir dono do servidor, obtive %v", err)
@@ -2257,13 +2257,13 @@ func TestBanServerOwner(t *testing.T) {
 }
 
 func TestBanUserEmptyUserID(t *testing.T) {
-	if _, err := BanUser(testCtx(), testActorID(), "", true); !errors.Is(err, ErrUserNotFound) {
+	if _, err := BanUser(testCtx(), testActorID(), "", true, true); !errors.Is(err, ErrUserNotFound) {
 		t.Errorf("esperava ErrUserNotFound para id vazio, obtive %v", err)
 	}
 }
 
 func TestBanUserNonexistentUser(t *testing.T) {
-	if _, err := BanUser(testCtx(), testActorID(), randUUID(), true); !errors.Is(err, ErrUserNotFound) {
+	if _, err := BanUser(testCtx(), testActorID(), randUUID(), true, true); !errors.Is(err, ErrUserNotFound) {
 		t.Errorf("esperava ErrUserNotFound para id inexistente, obtive %v", err)
 	}
 }
@@ -9535,7 +9535,7 @@ func TestUserSummariesBatchIncludesBannedAndPreservesOrder(t *testing.T) {
 		t.Fatalf("Register second: %v", err)
 	}
 
-	if _, err := storage.SetUserBanned(testCtx(), second.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), second.ID, true, true); err != nil {
 		t.Fatalf("SetUserBanned: %v", err)
 	}
 
