@@ -2852,6 +2852,38 @@ func TestRemoveUserRoleRouteUserNotFound(t *testing.T) {
 
 // --- role_add / role_remove (websocket) ---
 
+// A permissão muda sem que a pessoa ganhe ou perca uma atribuição.
+func TestRoleUpdateAndDeleteBroadcastToMember(t *testing.T) {
+	e := newApp()
+	_, ownerToken := ownerTokenFor(t, e)
+	memberID, token := registerAndLogin(t, e)
+	role := createRoleFor(t, models.RolePermissions{ManageRoles: true})
+	assignRoleToUser(t, memberID, role.ID)
+	conn := openEventSocket(t, e, token)
+
+	body := []byte(`{"name":"Moderação","color":"#112233","permissions":{"pin_message":true}}`)
+	rec := do(t, e, http.MethodPut, "/roles/"+role.ID, body, authCookie(ownerToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /roles: %d %s", rec.Code, rec.Body.String())
+	}
+	var event struct {
+		Type string          `json:"type"`
+		Role json.RawMessage `json:"role"`
+	}
+	if err := json.Unmarshal(readWSMessage(t, conn), &event); err != nil {
+		t.Fatalf("falha ao decodificar role_update: %v", err)
+	}
+	if event.Type != "role_update" || !bytes.Equal(event.Role, bytes.TrimSpace(rec.Body.Bytes())) {
+		t.Errorf("esperava role_update com a role do PUT, obtive %s %s", event.Type, event.Role)
+	}
+
+	rec = do(t, e, http.MethodDelete, "/roles/"+role.ID, nil, authCookie(ownerToken))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /roles: %d %s", rec.Code, rec.Body.String())
+	}
+	assertRoleEvent(t, conn, "role_delete", "", role.ID)
+}
+
 // TestAssignUserRoleBroadcastsRoleAdd garante que atribuir uma role a um
 // usuário via POST /users/:user_id/roles distribui o evento role_add
 // ({user_id, role_id}) aos clientes websocket conectados.

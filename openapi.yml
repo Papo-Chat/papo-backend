@@ -2872,6 +2872,8 @@ paths:
         | `emoji_created`  | outbound  | `{ type: "emoji_created", emoji: { id, name, format, created_by, created_at } }` (distribuído a todos os clientes conectados após `POST /emojis` ser concluído; `emoji` tem os mesmos campos de `Emoji` em `GET /emojis`, exceto `image_blob`: a imagem não trafega no websocket e é buscada por `GET /emojis`; um evento por emoji criado, nenhum quando a criação falha) |
         | `role_add`       | outbound  | `{ type: "role_add", user_id, role_id }` (role atribuída ao usuário)                     |
         | `role_remove`    | outbound  | `{ type: "role_remove", user_id, role_id }` (role removida do usuário)                   |
+        | `role_update`    | outbound  | `{ type: "role_update", role }` (role completa, como na resposta de PUT /roles/{role_id}) |
+        | `role_delete`    | outbound  | `{ type: "role_delete", role_id }` (exclui a role e todas as suas atribuições)           |
         | `dm_update`      | unicast   | `{ type: "dm_update", dm: DirectConversation }` (estado por usuário; usado para inserir/atualizar a DM na rail) |
         | `presence_update`| outbound  | `{ type: "presence_update", user_id, status, status_message, typing, nickname }` (status: online/offline/away/busy) |
         | `presence_sync`  | unicast   | `{ type: "presence_sync", members: (user_id, status, status_message, user_voice: channel_id[])[] }` (status: online/offline/away/busy; user_voice lista os canais de voz atuais; enviado na conexão; sem nickname) |
