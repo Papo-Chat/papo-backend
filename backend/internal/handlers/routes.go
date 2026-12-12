@@ -1,8 +1,6 @@
 package handlers
 
 import (
-	"net/http"
-
 	"papo/internal/config"
 	"papo/internal/middleware"
 
@@ -73,7 +71,7 @@ func RegisterUserRoutes(e *echo.Echo, cfg *config.Config) {
 	e.POST("/users/user_summary_batch", func(c echo.Context) error {
 		return UserSummaryBatchHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
-	e.Match([]string{http.MethodPut, http.MethodPatch}, "/users/settings", func(c echo.Context) error {
+	e.PUT("/users/settings", func(c echo.Context) error {
 		return UpdateSettingsHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
 	e.PUT("/users/:user_id", func(c echo.Context) error {

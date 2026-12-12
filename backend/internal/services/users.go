@@ -90,30 +90,15 @@ func UpdateSettings(ctx context.Context, userID string, config models.UserConfig
 	if err != nil {
 		return models.UserSettings{}, err
 	}
-	auditSettingsUpdate(ctx, userID)
-	return settings, nil
-}
 
-// UpdateNotifyReply altera apenas o padrão de resposta da conta autenticada.
-func UpdateNotifyReply(ctx context.Context, userID string, notify bool) (models.UserSettings, error) {
-	settings, err := storage.UpdateNotifyReply(ctx, userID, notify)
-	if errors.Is(err, storage.ErrNotFound) {
-		return models.UserSettings{}, ErrUserNotFound
-	}
-	if err != nil {
-		return models.UserSettings{}, err
-	}
-	auditSettingsUpdate(ctx, userID)
-	return settings, nil
-}
-
-func auditSettingsUpdate(ctx context.Context, userID string) {
 	RecordAudit(ctx, AuditEntry{
 		ActorID:    userID,
 		Action:     ActionUserUpdateSettings,
 		EntityType: EntityUser,
 		EntityID:   &userID,
 	})
+
+	return settings, nil
 }
 
 // validateUserConfig confere os valores permitidos do user_config (README):

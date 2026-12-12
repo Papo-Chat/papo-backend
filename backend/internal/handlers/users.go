@@ -207,8 +207,7 @@ type updateSettingsRequest struct {
 	Config models.UserConfig `json:"config"`
 }
 
-// UpdateSettingsHandler recebe a configuração completa por PUT ou só a
-// preferência de resposta por PATCH /users/settings.
+// UpdateSettingsHandler implementa PUT /users/settings.
 func UpdateSettingsHandler(baseURL string, c echo.Context) error {
 	userID, ok := c.Get(middleware.UserIDContextKey).(string)
 	if !ok || userID == "" {
@@ -223,17 +222,7 @@ func UpdateSettingsHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
 	}
 
-	var settings models.UserSettings
-	var err error
-	if c.Request().Method == http.MethodPatch {
-		if req.Config.NotifyReply == nil {
-			return utils.SendProblem(c, baseURL, http.StatusBadRequest,
-				"invalid-param", "Parâmetro inválido", "config.notifyReply é obrigatório")
-		}
-		settings, err = services.UpdateNotifyReply(c.Request().Context(), userID, *req.Config.NotifyReply)
-	} else {
-		settings, err = services.UpdateSettings(c.Request().Context(), userID, req.Config)
-	}
+	settings, err := services.UpdateSettings(c.Request().Context(), userID, req.Config)
 	switch {
 	case errors.Is(err, services.ErrInvalidInput):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,

@@ -76,19 +76,3 @@ func UpsertUserSettings(ctx context.Context, userID string, config models.UserCo
 
 	return settings, nil
 }
-
-// UpdateNotifyReply altera só a preferência de resposta, sem regravar as
-// demais configurações que outro dispositivo pode ter mudado.
-func UpdateNotifyReply(ctx context.Context, userID string, notify bool) (models.UserSettings, error) {
-	row := GetDB().QueryRowContext(ctx,
-		`UPDATE user_settings
-		 SET config = jsonb_set(config, '{notifyReply}', to_jsonb($2::boolean)),
-		     version = $3, updated_at = NOW()
-		 WHERE user_id = $1 RETURNING `+userSettingsColumns,
-		userID, notify, models.CurrentVersion)
-	settings, err := scanUserSettings(row)
-	if err != nil {
-		return models.UserSettings{}, mapStorageError(err)
-	}
-	return settings, nil
-}
