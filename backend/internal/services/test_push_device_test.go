@@ -33,7 +33,7 @@ func TestRegisterPushDeviceValidatesAppID(t *testing.T) {
 	t.Setenv("USE_FCM_RELAY", "true")
 	setPushApps(t, [2]string{"fcm", "papo-a"})
 	for _, appID := range []string{"", "  ", "com espaço", "-papo", "papo/a", strings.Repeat("a", 129)} {
-		_, err := RegisterPushDevice(testCtx(), testActorID(), "tok-"+randHex(6), "android", "fcm", appID, "Pixel")
+		_, err := RegisterPushDevice(testCtx(), testActorID(), "tok-"+randHex(6), "android", "fcm", appID, "Pixel", false)
 		if !errors.Is(err, ErrPushAppIDInvalid) {
 			t.Fatalf("app_id %q: erro %v, esperado ErrPushAppIDInvalid", appID, err)
 		}
@@ -47,7 +47,7 @@ func TestRegisterPushDeviceAppsReadFailure(t *testing.T) {
 	setPushApps(t, [2]string{"fcm", "papo-a"})
 	ctx, cancel := context.WithCancel(testCtx())
 	cancel()
-	_, err := RegisterPushDevice(ctx, testActorID(), "tok-"+randHex(6), "android", "fcm", "papo-a", "Pixel")
+	_, err := RegisterPushDevice(ctx, testActorID(), "tok-"+randHex(6), "android", "fcm", "papo-a", "Pixel", false)
 	if err == nil || errors.Is(err, ErrPushAppUnsupported) {
 		t.Fatalf("erro = %v, esperado falha da consulta", err)
 	}
@@ -61,7 +61,7 @@ func TestRegisterPushDeviceAcceptsPublishedApps(t *testing.T) {
 
 	for _, provider := range []string{"fcm", ""} {
 		device, err := RegisterPushDevice(testCtx(), testActorID(), "tok-"+randHex(6), "android",
-			provider, " papo-b ", "Pixel")
+			provider, " papo-b ", "Pixel", false)
 		if err != nil {
 			t.Fatalf("provider %q: erro inesperado %v", provider, err)
 		}
@@ -71,7 +71,7 @@ func TestRegisterPushDeviceAcceptsPublishedApps(t *testing.T) {
 	}
 	long := strings.Repeat("a", 128)
 	setPushApps(t, [2]string{"fcm", long})
-	if _, err := RegisterPushDevice(testCtx(), testActorID(), "tok-"+randHex(6), "ios", "fcm", long, ""); err != nil {
+	if _, err := RegisterPushDevice(testCtx(), testActorID(), "tok-"+randHex(6), "ios", "fcm", long, "", false); err != nil {
 		t.Fatalf("app_id de 128 caracteres: erro inesperado %v", err)
 	}
 }
@@ -96,7 +96,7 @@ func TestRegisterPushDeviceRejectsUnsupportedApp(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("USE_FCM_RELAY", tc.pushEnabled)
 			_, err := RegisterPushDevice(testCtx(), testActorID(), "tok-"+randHex(6), "android",
-				tc.provider, tc.appID, "Pixel")
+				tc.provider, tc.appID, "Pixel", false)
 			if !errors.Is(err, ErrPushAppUnsupported) {
 				t.Fatalf("erro %v, esperado ErrPushAppUnsupported", err)
 			}

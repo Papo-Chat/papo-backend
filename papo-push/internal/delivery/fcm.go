@@ -35,17 +35,14 @@ func NewFCM(credentialsFile string) (*FCMDelivery, error) {
 	return &FCMDelivery{client: client}, nil
 }
 
-// buildMessage converte o Message + target em uma mensagem do FCM (token +
-// notificação + data).
+// buildMessage converte a mensagem e o destino para o FCM.
 func (d *FCMDelivery) buildMessage(m Message, t Target) *messaging.Message {
-	msg := &messaging.Message{
-		Token: t.Token,
-		Notification: &messaging.Notification{
-			Title: m.Title,
-			Body:  m.Body,
-		},
-		Data: m.Data,
+	msg := &messaging.Message{Token: t.Token, Data: m.Data}
+	if m.DataOnly {
+		msg.Android = &messaging.AndroidConfig{Priority: "high"}
+		return msg
 	}
+	msg.Notification = &messaging.Notification{Title: m.Title, Body: m.Body}
 	if m.Tag != "" {
 		// No Android o FCM publica a notificação com esta tag; cada mensagem tem a
 		// sua, então nenhuma substitui outra.

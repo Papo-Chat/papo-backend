@@ -12,6 +12,7 @@ type PushDevice struct {
 	Provider   string    `json:"provider"`
 	AppID      string    `json:"app_id"`
 	DeviceName *string   `json:"device_name"`
+	DataOnly   bool      `json:"data_only"`
 	Enabled    bool      `json:"enabled"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`

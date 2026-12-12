@@ -371,11 +371,16 @@ func TestListEnabledPushDevices(t *testing.T) {
 	ctx := context.Background()
 	userID := createTestUser(t)
 
-	createTestDevice(t, userID, "tok-1")
-	createTestDevice(t, userID, "tok-2")
+	active, disabled := "active-"+userID, "disabled-"+userID
+	createTestDevice(t, userID, active)
+	createTestDevice(t, userID, disabled)
+	if _, err := testStore.db.ExecContext(ctx,
+		"UPDATE push_devices SET data_only = TRUE WHERE token = $1", active); err != nil {
+		t.Fatal(err)
+	}
 	// Desativa um dispositivo.
 	if _, err := testStore.db.ExecContext(ctx,
-		"UPDATE push_devices SET enabled = FALSE WHERE token = 'tok-2'"); err != nil {
+		"UPDATE push_devices SET enabled = FALSE WHERE token = $1", disabled); err != nil {
 		t.Fatalf("falha ao desativar dispositivo: %v", err)
 	}
 
@@ -386,8 +391,8 @@ func TestListEnabledPushDevices(t *testing.T) {
 	if len(devices) != 1 {
 		t.Fatalf("esperava 1 dispositivo ativo, obtive %d", len(devices))
 	}
-	if devices[0].Token != "tok-1" {
-		t.Fatalf("esperava tok-1, obtive %s", devices[0].Token)
+	if devices[0].Token != active || !devices[0].DataOnly {
+		t.Fatalf("esperava o dispositivo ativo com data_only, obtive %+v", devices[0])
 	}
 	if devices[0].Provider != "fcm" || devices[0].AppID != "app-teste" {
 		t.Fatalf("esperava fcm/app-teste, obtive %s/%s", devices[0].Provider, devices[0].AppID)

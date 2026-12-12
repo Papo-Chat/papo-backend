@@ -22,6 +22,7 @@ type pushDeviceRequest struct {
 	DeviceName string `json:"device_name"`
 	Provider   string `json:"provider"`
 	AppID      string `json:"app_id"`
+	DataOnly   bool   `json:"data_only"`
 }
 
 // RegisterPushDeviceHandler implementa PUT /users/me/push-device.
@@ -42,7 +43,7 @@ func RegisterPushDeviceHandler(baseURL string, c echo.Context) error {
 	}
 
 	_, err := services.RegisterPushDevice(c.Request().Context(), userID,
-		req.Token, req.Platform, req.Provider, req.AppID, req.DeviceName)
+		req.Token, req.Platform, req.Provider, req.AppID, req.DeviceName, req.DataOnly)
 	var unsupported *services.PushAppUnsupportedError
 	switch {
 	case errors.Is(err, services.ErrPushTokenInvalid):
@@ -51,6 +52,9 @@ func RegisterPushDeviceHandler(baseURL string, c echo.Context) error {
 	case errors.Is(err, services.ErrPushPlatformInvalid):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "campo 'platform' deve ser android ou ios")
+	case errors.Is(err, services.ErrPushDataOnlyInvalid):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", "campo 'data_only' só é aceito no Android")
 	case errors.Is(err, services.ErrPushDeviceNameInvalid):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "campo 'device_name' excede o tamanho máximo")

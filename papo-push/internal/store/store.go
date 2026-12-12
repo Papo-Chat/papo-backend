@@ -71,6 +71,7 @@ type PushDevice struct {
 	Provider   string
 	AppID      string
 	DeviceName *string
+	DataOnly   bool
 	Enabled    bool
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
@@ -81,7 +82,7 @@ type PushDevice struct {
 const pushOutboxColumns = "id, user_id, payload, notification_id, attempts, next_attempt_at, created_at, last_error, delivered_tokens"
 
 // pushDevicesColumns são as colunas da push_devices.
-const pushDevicesColumns = "id, user_id, token, platform, provider, app_id, device_name, enabled, created_at, updated_at, last_seen_at"
+const pushDevicesColumns = "id, " + pushDevicesColumnsNoID
 
 // pushDevicesColumnsNoID são as colunas da push_devices sem o id.
-const pushDevicesColumnsNoID = "user_id, token, platform, provider, app_id, device_name, enabled, created_at, updated_at, last_seen_at"
+const pushDevicesColumnsNoID = "user_id, token, platform, provider, app_id, device_name, data_only, enabled, created_at, updated_at, last_seen_at"
