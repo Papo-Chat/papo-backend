@@ -45,13 +45,11 @@ func SearchMessages(ctx context.Context, p SearchParams) ([]models.SearchResult,
 	}
 	fetch := p.Limit + 1
 
-	var args []any
+	args := []any{p.UserID}
 	arg := func(v any) string {
 		args = append(args, v)
 		return "$" + strconv.Itoa(len(args))
 	}
-
-	userID := arg(p.UserID)
 
 	var scoreExpr string
 	var textArg string
@@ -140,41 +138,9 @@ func SearchMessages(ctx context.Context, p SearchParams) ([]models.SearchResult,
 	}
 
 	if p.ChannelID == "" {
-		conds = append(conds, "(c.type <> 'dm' AND ("+
-			"EXISTS (SELECT 1 FROM servers s WHERE s.owner_id = "+userID+") "+
-			"OR c.permissions IS NULL "+
-			"OR c.permissions = '{}'::jsonb "+
-			"OR EXISTS ("+
-			"SELECT 1 FROM user_roles ur "+
-			"JOIN roles r ON r.id = ur.role_id "+
-			"WHERE ur.user_id = "+userID+
-			" AND (c.permissions -> r.id::text ->> 'read_channel') = 'true'"+
-			")"+
-			"))")
+		conds = append(conds, readableServerChannel)
 	} else {
-		conds = append(conds,
-			"("+"(c.type <> 'dm' AND ("+
-			"EXISTS (SELECT 1 FROM servers s WHERE s.owner_id = "+userID+") "+
-			"OR c.permissions IS NULL "+
-			"OR c.permissions = '{}'::jsonb "+
-			"OR EXISTS ("+
-			"SELECT 1 FROM user_roles ur "+
-			"JOIN roles r ON r.id = ur.role_id "+
-			"WHERE ur.user_id = "+userID+
-			" AND (c.permissions -> r.id::text ->> 'read_channel') = 'true'"+
-			")"+
-			"))"+
-			" OR (c.type = 'dm' AND EXISTS ("+
-				"SELECT 1 FROM direct_conversations dc "+
-				"WHERE dc.channel_id = c.id "+
-				"AND (dc.user_low_id = "+userID+" OR dc.user_high_id = "+userID+") "+
-				"AND NOT EXISTS ("+
-					"SELECT 1 FROM user_blocks b "+
-					"WHERE (b.user_id = dc.user_low_id AND b.blocked_user_id = dc.user_high_id) "+
-					"OR (b.user_id = dc.user_high_id AND b.blocked_user_id = dc.user_low_id)"+
-				")"+
-			")))",
-		)
+		conds = append(conds, readableChannel)
 	}
 
 	order := "DESC"

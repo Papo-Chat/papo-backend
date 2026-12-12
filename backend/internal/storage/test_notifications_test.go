@@ -380,3 +380,33 @@ func TestMarkChannelNotificationsReadUpTo(t *testing.T) {
 		t.Errorf("esperava 0 linhas na repetição, obtive %d", affected)
 	}
 }
+
+// Dois aparelhos podem ler os mesmos canais em ordens diferentes.
+// No empate de horário vale o maior id, como no histórico.
+func TestMarkChannelsReadConcurrent(t *testing.T) {
+	user := newTestUser(t)
+	a, b := newTestChannel(t), newTestChannel(t)
+	one := notificationTestMessage(t, a.ID, user.ID, user.ID, "uma")
+	two := notificationTestMessage(t, a.ID, user.ID, user.ID, "outra")
+	third := notificationTestMessage(t, b.ID, user.ID, user.ID, "terceira")
+	if _, err := GetDB().ExecContext(testCtx(), "UPDATE messages SET created_at = NOW() WHERE channel_id = $1", a.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	errs := make(chan error, 2)
+	mark := func(channels, messages []string) {
+		_, _, err := MarkChannelsRead(testCtx(), user.ID, channels, messages)
+		errs <- err
+	}
+	go mark([]string{a.ID, b.ID}, []string{one.ID, third.ID})
+	go mark([]string{b.ID, a.ID}, []string{third.ID, two.ID})
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	state, err := GetLastReadMessage(testCtx(), user.ID, a.ID)
+	if err != nil || state.LastReadMessageID != max(one.ID, two.ID) {
+		t.Fatalf("posição final = %+v, erro: %v", state, err)
+	}
+}

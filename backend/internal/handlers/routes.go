@@ -162,6 +162,9 @@ func RegisterChannelRoutes(e *echo.Echo, cfg *config.Config) {
 	e.POST("/channels/:channel_id/user/:user_id/settings", func(c echo.Context) error {
 		return UpdateChannelUserSettingHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
+	e.PUT("/channels/read", func(c echo.Context) error {
+		return MarkChannelsReadHandler(cfg.BaseURL, c)
+	}, middleware.JWTMiddleware)
 	e.PUT("/channels/:channel_id/read", func(c echo.Context) error {
 		return MarkChannelReadHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
