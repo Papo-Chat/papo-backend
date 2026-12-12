@@ -24,8 +24,8 @@ var (
 )
 
 // Register cria um novo usuário.
-// Valida username e senha, recusa o cadastro quando o IP já foi usado por um
-// usuário banido, gera o hash bcrypt da senha e grava o último IP do usuário
+// Valida username e senha, recusa o cadastro quando o IP está bloqueado,
+// gera o hash bcrypt da senha e grava o último IP do usuário
 // para que a regra de banimento por IP se aplique desde a primeira conexão.
 // O usuário retornado não contém o password_hash.
 func Register(ctx context.Context, username, password, ip string) (models.User, error) {

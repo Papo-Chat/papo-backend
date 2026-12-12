@@ -825,10 +825,11 @@ paths:
         revogadas imediatamente e suas conexões WebSocket são encerradas.
         Cookies de sessão remanescentes são rejeitados e expirados na próxima
         requisição autenticada. O usuário banido não pode realizar novo login.
-        As outras contas com o mesmo último IP também perdem suas sessões e
-        conexões WebSocket. O IP fica bloqueado para cadastro e login. O dono
-        e quem tem `manage_server` mantêm suas sessões e podem entrar pelo
-        mesmo IP. A exceção não se aplica à conta banida diretamente.
+        Por padrão, as outras contas com o mesmo último IP também perdem suas
+        sessões e conexões WebSocket. O IP fica bloqueado para cadastro e login.
+        Com `ban_ip: false`, o banimento vale só para a conta indicada.
+        O dono e quem tem `manage_server` mantêm suas sessões e podem entrar
+        pelo mesmo IP. A exceção não se aplica à conta banida diretamente.
         Desbanir não reativa sessões antigas; é necessário autenticar novamente.
       parameters:
         - $ref: '#/components/parameters/UserId'
@@ -3450,6 +3451,10 @@ components:
         ban_state:
           type: boolean
           description: true para banir, false para desbanir
+        ban_ip:
+          type: boolean
+          default: true
+          description: Inclui o último IP da conta no banimento. Ignorado ao desbanir.
 
     ReplaceServerRequest:
       type: object

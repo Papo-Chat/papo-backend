@@ -536,6 +536,7 @@ func UpdateBannerHandler(baseURL string, c echo.Context) error {
 type banUserRequest struct {
 	UserID   string `json:"user_id"`
 	BanState *bool  `json:"ban_state"`
+	BanIP    bool   `json:"ban_ip"`
 }
 
 // BanUserHandler implementa PUT /users/:user_id/ban.
@@ -555,7 +556,7 @@ func BanUserHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "user_id ausente")
 	}
 
-	var req banUserRequest
+	req := banUserRequest{BanIP: true}
 	if err := c.Bind(&req); err != nil {
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
@@ -565,7 +566,7 @@ func BanUserHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "campo 'ban_state' é obrigatório")
 	}
 
-	ids, err := services.BanUser(c.Request().Context(), userID, targetID, *req.BanState)
+	ids, err := services.BanUser(c.Request().Context(), userID, targetID, *req.BanState, req.BanIP)
 	if err != nil {
 		switch {
 		case errors.Is(err, services.ErrUserNotFound):
