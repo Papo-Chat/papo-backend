@@ -125,12 +125,50 @@ func MarkChannelReadHandler(baseURL string, c echo.Context) error {
 	}
 
 	if state != nil {
-		websocket.GetHub().SendToUser(userID, websocket.ReadStateOutbound{
-			Type:  websocket.EventTypeReadState,
-			Reads: []models.ReadState{*state},
-		})
+		sendReadState(userID, []models.ReadState{*state})
 	}
 	return c.NoContent(http.StatusNoContent)
+}
+
+// MarkChannelsReadHandler implementa PUT /channels/read.
+func MarkChannelsReadHandler(baseURL string, c echo.Context) error {
+	userID, ok := c.Get(middleware.UserIDContextKey).(string)
+	if !ok || userID == "" {
+		return utils.SendProblem(c, baseURL, http.StatusUnauthorized,
+			"unauthorized", "Token inválido ou expirado",
+			"token de autenticação ausente, inválido ou expirado")
+	}
+
+	var reads []models.ChannelRead
+	if err := c.Bind(&reads); err != nil {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
+	}
+	states, changed, err := services.MarkChannelsRead(c.Request().Context(), userID, reads)
+	switch {
+	case errors.Is(err, services.ErrInvalidInput):
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", "informe de 1 a 500 pares de channel_id e message_id, sem repetir canais")
+	case errors.Is(err, services.ErrMessageNotFound):
+		return utils.SendProblem(c, baseURL, http.StatusNotFound,
+			"not-found", "Recurso não encontrado", "mensagem não encontrada em canal acessível")
+	case err != nil:
+		utils.Errorf("request_id=%s falha ao registrar leituras: %v", c.Request().Header.Get(echo.HeaderXRequestID), err)
+		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
+			"internal", "Erro interno", "falha ao registrar leituras")
+	}
+
+	sendReadState(userID, changed)
+	return c.JSON(http.StatusOK, states)
+}
+
+func sendReadState(userID string, reads []models.ReadState) {
+	if len(reads) > 0 {
+		websocket.GetHub().SendToUser(userID, websocket.ReadStateOutbound{
+			Type:  websocket.EventTypeReadState,
+			Reads: reads,
+		})
+	}
 }
 
 // ListUserNotificationsHandler implementa GET /users/:user_id/notifications:

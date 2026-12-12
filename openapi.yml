@@ -1638,6 +1638,58 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /channels/read:
+    put:
+      tags: [Notifications]
+      summary: Registra a leitura de vários canais de uma vez
+      description: |
+        Envie uma mensagem por canal, até a qual o usuário leu. Mensagens
+        posteriores continuam não lidas, mesmo se chegarem durante o pedido.
+        Se algum par não existir ou o usuário não puder ler o canal, nenhuma
+        leitura é gravada. A resposta traz a posição efetiva de cada canal
+        na ordem do pedido, inclusive se estiver à frente da informada.
+        Um único evento `read_state` leva só os avanços às conexões da conta.
+        Sem avanço, não há evento.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              minItems: 1
+              maxItems: 500
+              items:
+                type: object
+                required: [channel_id, message_id]
+                properties:
+                  channel_id:
+                    type: string
+                    format: uuid
+                  message_id:
+                    type: string
+                    format: uuid
+      responses:
+        '200':
+          description: Posições de leitura atuais
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ReadState'
+        '400':
+          description: Lote vazio, mais de 500 itens, id inválido ou canal repetido
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /channels/{channel_id}/read:
     put:
       tags: [Notifications]
@@ -1648,9 +1700,8 @@ paths:
         bypassa). Avança o last_read do usuário somente para frente e marca
         como lidas as notificações do usuário nesse canal até a mensagem
         informada. Só quando a posição avança, envia read_state às conexões
-        do próprio usuário. Listar mensagens NÃO avança o last_read; este endpoint é o
-        ponto de registro do read (chamado quando o usuário alcança a mensagem
-        mais nova do canal).
+        do próprio usuário. Listar mensagens não avança o last_read.
+        Para vários canais, use PUT /channels/read.
       parameters:
         - $ref: '#/components/parameters/ChannelId'
       requestBody:
@@ -3649,6 +3700,25 @@ components:
             Null quando o usuário ainda não leu o canal.
         notification_settings:
           $ref: '#/components/schemas/NotificationSettings'
+    ReadState:
+      type: object
+      required: [channel_id, message_id, message_created_at, last_read_at]
+      properties:
+        channel_id:
+          type: string
+          format: uuid
+        message_id:
+          type: string
+          format: uuid
+        message_created_at:
+          type: string
+          format: date-time
+          description: Data da mensagem que, junto com message_id, ordena a leitura.
+        last_read_at:
+          type: string
+          format: date-time
+          description: Momento em que o servidor registrou o avanço.
+
     NotificationSettings:
       type: string
       enum: [off, only_mentions, all]

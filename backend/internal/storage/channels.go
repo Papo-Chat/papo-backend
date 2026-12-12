@@ -14,6 +14,27 @@ import (
 
 const channelColumns = "id, name, permissions, type, position, created_at, topic, parent_id"
 
+// Filtros de leitura da busca e da leitura em lote. c é o canal e $1 é
+// o usuário. Nem o dono do servidor pode ler uma DM de outros usuários.
+const readableServerChannel = `(c.type <> 'dm' AND (
+	EXISTS (SELECT 1 FROM servers s WHERE s.owner_id = $1)
+	OR c.permissions IS NULL OR c.permissions = '{}'::jsonb
+	OR EXISTS (
+		SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+		WHERE ur.user_id = $1 AND (c.permissions -> r.id::text ->> 'read_channel') = 'true'
+	)
+))`
+
+const readableChannel = `(` + readableServerChannel + ` OR (c.type = 'dm' AND EXISTS (
+	SELECT 1 FROM direct_conversations dc
+	WHERE dc.channel_id = c.id AND (dc.user_low_id = $1 OR dc.user_high_id = $1)
+	AND NOT EXISTS (
+		SELECT 1 FROM user_blocks b
+		WHERE (b.user_id = dc.user_low_id AND b.blocked_user_id = dc.user_high_id)
+		   OR (b.user_id = dc.user_high_id AND b.blocked_user_id = dc.user_low_id)
+	)
+)))`
+
 // ErrPositionConflict indica que a posição atual do canal não corresponde
 // à posição informada na requisição.
 var ErrPositionConflict = errors.New("posição do canal desatualizada")

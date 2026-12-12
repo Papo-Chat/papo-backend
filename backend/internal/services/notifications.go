@@ -12,6 +12,8 @@ import (
 	"papo/internal/models"
 	"papo/internal/storage"
 	"papo/internal/utils"
+
+	"github.com/google/uuid"
 )
 
 // ErrNotificationNotFound indica que a notificação não existe.
@@ -264,6 +266,35 @@ func MarkChannelRead(ctx context.Context, actorID, channelID, messageID string) 
 	}
 
 	return state, nil
+}
+
+// MarkChannelsRead aceita uma posição por canal, até o limite da listagem
+// de canais. Devolve as posições atuais e, à parte, só as que avançaram.
+func MarkChannelsRead(ctx context.Context, actorID string, reads []models.ChannelRead) ([]models.ReadState, []models.ReadState, error) {
+	if actorID == "" || len(reads) == 0 || len(reads) > 500 {
+		return nil, nil, ErrInvalidInput
+	}
+	seen := make(map[uuid.UUID]bool, len(reads))
+	channels := make([]string, len(reads))
+	messages := make([]string, len(reads))
+	for i, read := range reads {
+		channel, err := uuid.Parse(read.ChannelID)
+		if err != nil || seen[channel] {
+			return nil, nil, ErrInvalidInput
+		}
+		seen[channel] = true
+		message, err := uuid.Parse(read.MessageID)
+		if err != nil {
+			return nil, nil, ErrInvalidInput
+		}
+		channels[i], messages[i] = channel.String(), message.String()
+	}
+
+	states, changed, err := storage.MarkChannelsRead(ctx, actorID, channels, messages)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, nil, ErrMessageNotFound
+	}
+	return states, changed, err
 }
 
 // NotificationDelivery é uma entrega de notificação via WebSocket
