@@ -394,12 +394,53 @@ func CanManageServer(ctx context.Context, userID string) (bool, error) {
 	return allowed, err
 }
 
-// O alvo é banido diretamente, mesmo que tenha manage_server. Só as outras
-// contas com o mesmo último IP podem ficar de fora por serem administradoras.
+// A prévia e o banimento consultam as mesmas contas. A transação refaz
+// a consulta porque o IP ou as permissões podem mudar até a confirmação.
+const ipBanAccountsSQL = `SELECT u.id, u.username, ` + canManageServerSQL + ` AS exempt
+	FROM users u WHERE u.last_ip = $1 AND u.id <> $2`
+
+// PreviewBan lista as outras contas afetadas e as isentas do bloqueio por IP.
+func PreviewBan(ctx context.Context, targetID string) (models.BanPreview, error) {
+	preview := models.BanPreview{Affected: []models.BanAccount{}, Exempt: []models.BanAccount{}}
+	var ip sql.NullString
+	var owner bool
+	err := GetDB().QueryRowContext(ctx,
+		`SELECT last_ip, EXISTS (SELECT 1 FROM servers WHERE owner_id = u.id)
+		 FROM users u WHERE u.id = $1`, targetID,
+	).Scan(&ip, &owner)
+	if err != nil {
+		return preview, mapStorageError(err)
+	}
+	if owner {
+		return preview, ErrServerOwner
+	}
+	if ip.String == "" {
+		return preview, nil
+	}
+
+	rows, err := GetDB().QueryContext(ctx, ipBanAccountsSQL+" ORDER BY u.username", ip.String, targetID)
+	if err != nil {
+		return preview, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var account models.BanAccount
+		var exempt bool
+		if err := rows.Scan(&account.ID, &account.Username, &exempt); err != nil {
+			return preview, err
+		}
+		if exempt {
+			preview.Exempt = append(preview.Exempt, account)
+		} else {
+			preview.Affected = append(preview.Affected, account)
+		}
+	}
+	return preview, rows.Err()
+}
+
 func usersBlockedByIP(ctx context.Context, tx *sql.Tx, targetID, ip string) ([]string, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT u.id FROM users u
-		 WHERE u.last_ip = $1 AND u.id <> $2 AND NOT `+canManageServerSQL,
+		`SELECT id FROM (`+ipBanAccountsSQL+`) AS accounts WHERE NOT exempt`,
 		ip, targetID,
 	)
 	if err != nil {

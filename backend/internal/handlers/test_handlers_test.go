@@ -981,6 +981,89 @@ func cleanupBan(t *testing.T, userID string) {
 	})
 }
 
+func TestBanPreview(t *testing.T) {
+	e := newApp()
+	ownerID, ownerToken := ownerTokenFor(t, e)
+	adminID, adminToken := registerAndLogin(t, e)
+	memberID, memberToken := registerAndLogin(t, e)
+	targetID, _ := registerAndLogin(t, e)
+	cleanupBan(t, targetID)
+	role := createRoleFor(t, models.RolePermissions{ManageServer: true})
+	assignRoleToUser(t, adminID, role.ID)
+
+	ip := newRandomIP()
+	for _, id := range []string{ownerID, adminID, memberID, targetID} {
+		if err := storage.UpdateUserLastIP(testCtx(), id, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path := "/users/" + targetID + "/ban"
+	rec := do(t, e, http.MethodGet, path+"/preview", nil, authCookie(adminToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prévia: %d %s", rec.Code, rec.Body.String())
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte(ip)) || bytes.Contains(rec.Body.Bytes(), []byte("last_ip")) {
+		t.Fatal("a prévia não deve revelar o IP")
+	}
+	var preview models.BanPreview
+	if err := json.Unmarshal(rec.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Affected) != 1 || preview.Affected[0].ID != memberID || preview.Affected[0].Username == "" {
+		t.Fatalf("esperava só o membro afetado, obtive %+v", preview.Affected)
+	}
+	if len(preview.Exempt) != 2 || preview.Exempt[0].Username >= preview.Exempt[1].Username {
+		t.Fatalf("esperava dono e administrador em ordem de username, obtive %+v", preview.Exempt)
+	}
+	for _, account := range preview.Exempt {
+		if account.ID != ownerID && account.ID != adminID {
+			t.Fatalf("isenção inesperada: %+v", account)
+		}
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); err != nil {
+		t.Fatalf("a prévia revogou a sessão: %v", err)
+	}
+
+	// Entre a prévia e a confirmação, o membro recebeu manage_server.
+	assignRoleToUser(t, memberID, role.ID)
+	rec = do(t, e, http.MethodPut, path, newBanBody(targetID, true), authCookie(ownerToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ban: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); err != nil {
+		t.Fatalf("o banimento ignorou a nova permissão: %v", err)
+	}
+}
+
+func TestBanPreviewAccess(t *testing.T) {
+	e := newApp()
+	ownerID, ownerToken := ownerTokenFor(t, e)
+	memberID, memberToken := registerAndLogin(t, e)
+	if err := storage.UpdateUserLastIP(testCtx(), memberID, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target string
+		cookie *http.Cookie
+		status int
+	}{
+		{memberID, nil, http.StatusUnauthorized},
+		{memberID, authCookie(memberToken), http.StatusForbidden},
+		{ownerID, authCookie(ownerToken), http.StatusConflict},
+		{randUUID(), authCookie(ownerToken), http.StatusNotFound},
+		{memberID, authCookie(ownerToken), http.StatusOK},
+	} {
+		rec := do(t, e, http.MethodGet, "/users/"+tc.target+"/ban/preview", nil, tc.cookie)
+		if rec.Code != tc.status {
+			t.Fatalf("esperava %d, obtive %d: %s", tc.status, rec.Code, rec.Body.String())
+		}
+		if tc.status == http.StatusOK && strings.TrimSpace(rec.Body.String()) != `{"affected":[],"exempt":[]}` {
+			t.Errorf("sem IP esperava listas vazias, obtive %s", rec.Body.String())
+		}
+	}
+}
+
 // TestBanRouteOwnerBansUser garante que o dono de um servidor consegue banir
 // o usuário alvo e que o estado é persistido.
 func TestBanRouteOwnerBansUser(t *testing.T) {
