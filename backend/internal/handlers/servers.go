@@ -79,15 +79,14 @@ func CreateServerHandler(baseURL string, c echo.Context) error {
 			"token de autenticação ausente, inválido ou expirado")
 	}
 
-	var req createServerRequest
+	req := createServerRequest{Public: true}
 	if err := c.Bind(&req); err != nil {
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
 	}
-	password := req.Password
 
 	cfg := config.LoadConfig()
-	_, err := services.CreateServerWithIcon(c.Request().Context(), req.Name, req.IconBlob, req.IconFormat, req.Public, password, &userID)
+	_, err := services.CreateServerWithIcon(c.Request().Context(), req.Name, req.IconBlob, req.IconFormat, req.Public, req.Password, &userID)
 	if resp, ok := passwordPolicyResponse(c, baseURL, err, cfg.MinPasswordLength); ok {
 		return resp
 	}
