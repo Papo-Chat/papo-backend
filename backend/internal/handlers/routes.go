@@ -103,6 +103,9 @@ func RegisterUserRoutes(e *echo.Echo, cfg *config.Config) {
 	e.DELETE("/users/me/push-device", func(c echo.Context) error {
 		return RemovePushDeviceHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
+	e.GET("/users/:user_id/ban/preview", func(c echo.Context) error {
+		return PreviewBanHandler(cfg.BaseURL, c)
+	}, middleware.JWTMiddleware, middleware.RequireServerOwnerOrManageServer())
 	e.PUT("/users/:user_id/ban", func(c echo.Context) error {
 		return BanUserHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware, middleware.RequireServerOwnerOrManageServer())

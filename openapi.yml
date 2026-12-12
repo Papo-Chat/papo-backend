@@ -815,6 +815,39 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /users/{user_id}/ban/preview:
+    get:
+      tags: [Users]
+      summary: Mostra quem mais seria afetado pelo bloqueio do IP
+      description: |
+        Disponível ao dono e a quem tem `manage_server`. Lista, por username,
+        as outras contas com o mesmo último IP, sem revelar o endereço.
+        A prévia não altera sessões nem bane contas. O PUT recalcula as listas
+        ao confirmar. Com `ban_ip: false`, só o alvo é afetado.
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '200':
+          description: Outras contas afetadas e isentas. Sem IP, ambas as listas vêm vazias.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BanPreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: O dono do servidor não pode ser banido
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /users/{user_id}/ban:
     put:
       tags: [Users]
@@ -3439,6 +3472,31 @@ components:
         password:
           type: string
           description: Nova senha do usuário, precisa ter no mínimo 8 caracteres, 1 letra maíscula + 1 caractere especial
+
+    BanAccount:
+      type: object
+      required: [id, username]
+      properties:
+        id:
+          type: string
+          format: uuid
+        username:
+          type: string
+
+    BanPreview:
+      type: object
+      required: [affected, exempt]
+      properties:
+        affected:
+          type: array
+          description: Contas que perderiam as sessões e o acesso pelo IP, sem banimento direto
+          items:
+            $ref: '#/components/schemas/BanAccount'
+        exempt:
+          type: array
+          description: Dono e administradores isentos do bloqueio por IP
+          items:
+            $ref: '#/components/schemas/BanAccount'
 
     BanUserRequest:
       type: object

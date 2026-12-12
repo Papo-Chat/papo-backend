@@ -533,6 +533,32 @@ func UpdateBannerHandler(baseURL string, c echo.Context) error {
 	})
 }
 
+// PreviewBanHandler implementa GET /users/:user_id/ban/preview.
+func PreviewBanHandler(baseURL string, c echo.Context) error {
+	preview, err := services.PreviewBan(c.Request().Context(), c.Param("user_id"))
+	if err != nil {
+		return banError(baseURL, c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, preview)
+}
+
+func banError(baseURL string, c echo.Context, err error) error {
+	switch {
+	case errors.Is(err, services.ErrUserNotFound):
+		return utils.SendProblem(c, baseURL, http.StatusNotFound,
+			"not-found", "Recurso não encontrado", "usuário não encontrado")
+	case errors.Is(err, services.ErrServerOwner):
+		return utils.SendProblem(c, baseURL, http.StatusConflict,
+			"conflict", "Ação proibida", "usuário dono do servidor")
+	default:
+		utils.Errorf("request_id=%s falha no banimento: %v",
+			c.Request().Header.Get(echo.HeaderXRequestID), err)
+		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
+			"internal", "Erro interno", "falha no banimento")
+	}
+}
+
 type banUserRequest struct {
 	UserID   string `json:"user_id"`
 	BanState *bool  `json:"ban_state"`
@@ -568,19 +594,7 @@ func BanUserHandler(baseURL string, c echo.Context) error {
 
 	ids, err := services.BanUser(c.Request().Context(), userID, targetID, *req.BanState, req.BanIP)
 	if err != nil {
-		switch {
-		case errors.Is(err, services.ErrUserNotFound):
-			return utils.SendProblem(c, baseURL, http.StatusNotFound,
-				"not-found", "Recurso não encontrado", "usuário não encontrado")
-		case errors.Is(err, services.ErrServerOwner):
-			return utils.SendProblem(c, baseURL, http.StatusConflict,
-				"conflict", "Ação proibida", "usuário dono do servidor")
-		default:
-			utils.Errorf("request_id=%s falha ao alterar o estado de banimento do usuário: %v",
-				c.Request().Header.Get(echo.HeaderXRequestID), err)
-			return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
-				"internal", "Erro interno", "falha ao alterar o estado de banimento do usuário")
-		}
+		return banError(baseURL, c, err)
 	}
 
 	for _, id := range ids {

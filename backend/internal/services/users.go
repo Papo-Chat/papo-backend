@@ -556,6 +556,19 @@ func UpdateStatus(ctx context.Context, userID string, status *string) error {
 	return nil
 }
 
+// PreviewBan mostra o efeito de incluir o último IP no banimento.
+func PreviewBan(ctx context.Context, targetID string) (models.BanPreview, error) {
+	id, err := uuid.Parse(targetID)
+	if err != nil {
+		return models.BanPreview{}, ErrUserNotFound
+	}
+	preview, err := storage.PreviewBan(ctx, id.String())
+	if errors.Is(err, storage.ErrNotFound) {
+		return models.BanPreview{}, ErrUserNotFound
+	}
+	return preview, err
+}
+
 // BanUser altera o banimento e devolve as contas a desconectar.
 func BanUser(ctx context.Context, actorID, targetID string, banState, banIP bool) ([]string, error) {
 	if targetID == "" {
