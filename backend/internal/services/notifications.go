@@ -294,9 +294,9 @@ type NotificationDelivery struct {
 // Rotina async/best-effort: falhas individuais são logadas e puladas.
 //
 // Triggers (geram row + evento): menção direta @mention(<@user_id>) no conteúdo,
-// reply_to de uma mensagem do usuário e @everyone (somente quando o autor
-// tem a permissão everyone_message; sem a permissão, @everyone não faz
-// nada). O autor da mensagem nunca é notificado. Configuração 'all' sem
+// resposta a uma mensagem do usuário com notify_reply=true e @everyone
+// (somente quando o autor tem a permissão everyone_message).
+// O autor da mensagem nunca é notificado. Configuração 'all' sem
 // trigger: só evento (id efêmero, sem row). Configuração 'off': nada.
 // Somente usuários que podem ler o canal (mesma regra do broadcast do
 // canal) são notificados.
@@ -328,7 +328,7 @@ func DispatchMessageNotifications(ctx context.Context, requestID string, message
 		triggered[match[1]] = true
 	}
 
-	if message.ReplyTo != nil && *message.ReplyTo != "" {
+	if message.NotifyReply && message.ReplyTo != nil && *message.ReplyTo != "" {
 		referenced, err := storage.GetMessageByID(ctx, *message.ReplyTo)
 		if err != nil {
 			if !errors.Is(err, storage.ErrNotFound) {

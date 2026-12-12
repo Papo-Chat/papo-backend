@@ -2649,6 +2649,8 @@ paths:
                 reply_to:
                   type: string
                   format: uuid
+                notify_reply:
+                  $ref: '#/components/schemas/NotifyReply'
                 embeds:
                   type: string
                   description: JSON array de embeds customizados
@@ -2786,7 +2788,7 @@ paths:
 
         | Event            | Direction | Payload                                                                           |
         | ---------        | --------- | ---------------------------------------------------------------------             |
-        | `message`        | outbound  | `{ type: "message", id, channel_id, author_id, webhook_id?, external_author?, content, reply_to?, attachments?, created_at }` (reply_to: null quando não é resposta; sem reactions/embeds/user_reactions; webhook_id/external_author presentes somente em mensagens de webhook) |
+        | `message`        | outbound  | `{ type: "message", id, channel_id, author_id, webhook_id?, external_author?, content, reply_to, notify_reply, attachments?, created_at }` (reply_to: null quando não é resposta; sem reactions/embeds/user_reactions; webhook_id/external_author presentes somente em mensagens de webhook) |
         | `message_edit`   | outbound  | `{ type: "message_edit", id, channel_id, content, edited_at }`                          |
         | `message_delete` | outbound  | `{ type: "message_delete", id, channel_id }`                                            |
         | `attachment_moderation_update` | outbound  | `{ type: "attachment_moderation_update", channel_id, message_id, attachment_id, status }` (status: sensitive; o blocked exclui a mensagem e chega como `message_delete`) |
@@ -3628,8 +3630,8 @@ components:
        Configuração de notificação do usuário autenticado neste canal (channel_user_settings). Ausência de row equivale ao padrão only_mentions.
         off: nenhuma notificação; only_mentions: notifica apenas quando o
         usuário é mencionado diretamente, é o autor da mensagem respondida
-        (reply_to) ou o canal recebe @everyone; all: notifica toda mensagem
-        do canal.
+        (reply_to com notify_reply=true) ou o canal recebe @everyone;
+        all: notifica toda mensagem do canal.
         
 
     ChannelUserSetting:
@@ -3853,6 +3855,15 @@ components:
         permissions:
           $ref: '#/components/schemas/ChannelPermissions'
 
+    NotifyReply:
+      type: boolean
+      default: true
+      description: >
+        Se houver reply_to, indica se a resposta, por si só, notifica o autor
+        da mensagem respondida. Omitido no envio equivale a true. O valor
+        false não desativa menções diretas, @everyone, notificações de DM
+        nem a configuração all do canal. Definido no envio e mantido na edição.
+
     Message:
       type: object
       nullable: true
@@ -3884,6 +3895,8 @@ components:
             Id da mensagem respondida (sempre do mesmo canal). Null quando a
             mensagem não é uma resposta. Sem FK: pode apontar para uma mensagem
             já excluída (o cliente exibe "mensagem não disponível").
+        notify_reply:
+          $ref: '#/components/schemas/NotifyReply'
         webhook_id:
           type: string
           format: uuid
@@ -4022,7 +4035,7 @@ components:
       description: >
         Última mensagem do canal em forma resumida, como exibida na listagem
         de canais (diferente do schema Message): inclui author_username e não
-        inclui channel_id, edited_at, reply_to, attachments, embeds,
+        inclui channel_id, edited_at, reply_to, notify_reply, attachments, embeds,
         reactions ou user_reactions.
       properties:
         id:
@@ -4240,6 +4253,8 @@ components:
           description: >
             Opcional. Id da mensagem respondida; deve existir e estar no mesmo
             canal.
+        notify_reply:
+          $ref: '#/components/schemas/NotifyReply'
         attachments:
           type: array
           items:

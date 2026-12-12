@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -495,6 +496,62 @@ func TestDispatchMessageNotificationsReplyTo(t *testing.T) {
 	}
 	if deliveries[0].UserID != other.ID {
 		t.Errorf("esperava entrega para o autor da mensagem referenciada %q, obtive %q", other.ID, deliveries[0].UserID)
+	}
+}
+
+// notify_reply=false desliga só a notificação pela resposta. Menções e DMs
+// continuam gerando notificações, e all continua gerando o evento efêmero.
+func TestDispatchMessageNotificationsQuietReply(t *testing.T) {
+	cleanServers(testCtx())
+	owner := notificationTestUser(t)
+	other := notificationTestUser(t)
+	channel := notificationTestChannel(t, owner.ID)
+	dm, _, err := OpenDirectConversation(testCtx(), owner.ID, other.ID)
+	if err != nil {
+		t.Fatalf("falha ao abrir DM: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name, channelID, content, setting string
+		deliver, persist                  bool
+	}{
+		{"sem menção", channel.ID, "resposta", "only_mentions", false, false},
+		{"menção direta", channel.ID, "olá @mention(<@" + other.ID + ">)", "only_mentions", true, true},
+		{"menção a todos", channel.ID, "olá @everyone", "only_mentions", true, true},
+		{"todas as mensagens", channel.ID, "resposta", "all", true, false},
+		{"DM", dm.ID, "resposta", "only_mentions", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := UpdateChannelUserSetting(testCtx(), other.ID, tc.channelID, other.ID, tc.setting); err != nil {
+				t.Fatalf("falha ao configurar notificações: %v", err)
+			}
+			target, err := storage.CreateMessage(testCtx(), tc.channelID, other.ID, "mensagem alvo", "", nil)
+			if err != nil {
+				t.Fatalf("falha ao criar mensagem alvo: %v", err)
+			}
+			reply, err := CreateMessageWithOptions(testCtx(), tc.channelID, owner.ID, tc.content, target.ID, false, nil, nil)
+			if err != nil {
+				t.Fatalf("falha ao criar resposta: %v", err)
+			}
+
+			deliveries := dispatchMessageNotifications(t, "req-1", reply.Message)
+			delivered := slices.ContainsFunc(deliveries, func(d NotificationDelivery) bool {
+				return d.UserID == other.ID
+			})
+			if delivered != tc.deliver {
+				t.Errorf("entrega ao autor: obtive %v, esperava %v", delivered, tc.deliver)
+			}
+			list, err := ListUserNotifications(testCtx(), other.ID, other.ID, nil, "")
+			if err != nil {
+				t.Fatalf("falha ao listar notificações: %v", err)
+			}
+			persisted := slices.ContainsFunc(list.Notifications, func(n models.NotificationSummary) bool {
+				return n.MessageID == reply.ID
+			})
+			if persisted != tc.persist {
+				t.Errorf("notificação persistida: obtive %v, esperava %v", persisted, tc.persist)
+			}
+		})
 	}
 }
 

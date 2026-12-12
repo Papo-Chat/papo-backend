@@ -14,6 +14,8 @@ type Message struct {
 	CreatedAt time.Time  `db:"created_at" json:"created_at"`
 	EditedAt  *time.Time `db:"edited_at" json:"edited_at"`
 	ReplyTo   *string    `db:"reply_to" json:"reply_to"`
+	// NotifyReply controla apenas a notificação ao autor de ReplyTo.
+	NotifyReply bool `db:"notify_reply" json:"notify_reply"`
 	// WebhookID/ExternalAuthor identificam mensagens de webhook (NULL em
 	// mensagens humanas). ExternalMessageID é a chave de idempotência do
 	// envio e jamais é serializada para clientes.

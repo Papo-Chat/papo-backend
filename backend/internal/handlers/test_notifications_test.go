@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -622,6 +623,30 @@ func TestCreateMessageRouteMentionCreatesNotification(t *testing.T) {
 	}
 }
 
+// O ponteiro distingue notify_reply=false de um campo ausente.
+type replyPayload struct {
+	Type        string `json:"type"`
+	ID          string `json:"id"`
+	ReplyTo     string `json:"reply_to"`
+	NotifyReply *bool  `json:"notify_reply"`
+}
+
+func (r replyPayload) repliesTo(targetID string, notify bool) bool {
+	return r.ID != "" && r.ReplyTo == targetID && r.NotifyReply != nil && *r.NotifyReply == notify
+}
+
+func assertReplyEvent(t *testing.T, conn *ws.Conn, id, targetID string, notify bool) {
+	t.Helper()
+	var event replyPayload
+	data := readWSMessage(t, conn)
+	if err := json.Unmarshal(data, &event); err != nil {
+		t.Fatalf("falha ao decodificar evento: %v", err)
+	}
+	if event.Type != "message" || event.ID != id || !event.repliesTo(targetID, notify) {
+		t.Errorf("esperava evento da resposta %s com notify_reply=%v, obtive %s", id, notify, data)
+	}
+}
+
 // TestCreateMessageRouteReplyToCreatesNotification garante que uma resposta
 // (reply_to) gera notificação para o autor da mensagem referenciada.
 func TestCreateMessageRouteReplyToCreatesNotification(t *testing.T) {
@@ -641,6 +666,7 @@ func TestCreateMessageRouteReplyToCreatesNotification(t *testing.T) {
 		t.Fatalf("falha ao decodificar mensagem alvo: %v", err)
 	}
 
+	conn := openEventSocket(t, e, ownerToken)
 	rec := doMultipart(t, e, http.MethodPost, "/messages",
 		map[string]string{"channel_id": channel.ID, "content": "resposta", "reply_to": target.ID}, nil, authCookie(ownerToken))
 	if rec.Code != http.StatusCreated {
@@ -651,12 +677,85 @@ func TestCreateMessageRouteReplyToCreatesNotification(t *testing.T) {
 		t.Fatalf("falha ao decodificar resposta: %v", err)
 	}
 
+	if !reply.NotifyReply {
+		t.Error("esperava notify_reply=true quando omitido")
+	}
+
+	assertReplyEvent(t, conn, reply.ID, target.ID, true)
+
 	// a notificação aponta para a mensagem de resposta (nova), não para a
 	// mensagem referenciada
 	list := waitForUserNotifications(t, e, otherToken, otherID, 1)
 	if list.Notifications[0].MessageID != reply.ID {
 		t.Errorf("esperava notificação da mensagem %s, obtive %s", reply.ID, list.Notifications[0].MessageID)
 	}
+}
+
+// TestCreateMessageRouteQuietReply garante que a resposta com anexo mantém
+// a referência e notify_reply=false no evento, na edição e nas listagens.
+func TestCreateMessageRouteQuietReply(t *testing.T) {
+	e := newApp()
+	ownerID, token := registerAndLogin(t, e)
+	createServerFor(t, ownerID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+	otherID, otherToken := registerAndLogin(t, e)
+	targetID := storageMustCreateMessage(t, channel.ID, otherID)
+	conn := openEventSocket(t, e, otherToken)
+
+	rec := doMultipart(t, e, http.MethodPost, "/messages",
+		map[string]string{"channel_id": channel.ID, "reply_to": targetID, "notify_reply": "false"},
+		map[string][][2]string{"attachments": {{"arquivo.txt", "conteúdo"}}}, authCookie(token))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /messages: esperava 201, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+	var reply replyPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
+		t.Fatalf("falha ao decodificar resposta: %v", err)
+	}
+	if !reply.repliesTo(targetID, false) {
+		t.Fatalf("esperava resposta com notify_reply=false: %s", rec.Body.String())
+	}
+	assertReplyEvent(t, conn, reply.ID, targetID, false)
+
+	rec = do(t, e, http.MethodPut, "/messages/"+reply.ID, []byte(`{"content":"editada"}`), authCookie(token))
+	var edited replyPayload
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &edited) != nil {
+		t.Fatalf("edição: status %d, corpo: %s", rec.Code, rec.Body.String())
+	}
+	if edited.ID != reply.ID || !edited.repliesTo(targetID, false) {
+		t.Error("a edição alterou a resposta")
+	}
+	if _, _, err := storage.PinMessage(context.Background(), channel.ID, reply.ID, ownerID); err != nil {
+		t.Fatalf("falha ao fixar resposta: %v", err)
+	}
+	for _, path := range []string{"messages", "pinned"} {
+		rec = do(t, e, http.MethodGet, "/channels/"+channel.ID+"/"+path, nil, authCookie(token))
+		var list struct {
+			Messages []replyPayload `json:"messages"`
+			Pinned   []replyPayload `json:"pinned"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &list) != nil {
+			t.Fatalf("%s: status %d, corpo: %s", path, rec.Code, rec.Body.String())
+		}
+		if !slices.ContainsFunc(append(list.Messages, list.Pinned...), func(m replyPayload) bool {
+			return m.ID == reply.ID && m.repliesTo(targetID, false)
+		}) {
+			t.Errorf("%s: resposta %s com notify_reply=false não encontrada", path, reply.ID)
+		}
+	}
+}
+
+func TestCreateMessageRouteInvalidNotifyReply(t *testing.T) {
+	e := newApp()
+	ownerID, token := registerAndLogin(t, e)
+	createServerFor(t, ownerID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+	targetID := storageMustCreateMessage(t, channel.ID, ownerID)
+	rec := doMultipart(t, e, http.MethodPost, "/messages", map[string]string{
+		"channel_id": channel.ID, "content": "resposta", "reply_to": targetID, "notify_reply": "talvez",
+	}, nil, authCookie(token))
+	assertProblem(t, rec, http.StatusBadRequest, "invalid-param", "Parâmetro inválido",
+		"notify_reply deve ser true ou false")
 }
 
 // TestCreateMessageRouteEveryoneCreatesNotifications garante que @everyone

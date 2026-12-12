@@ -191,6 +191,7 @@ type MessageOutbound struct {
 	Content        string                     `json:"content"`
 	CreatedAt      time.Time                  `json:"created_at"`
 	ReplyTo        *string                    `json:"reply_to"`
+	NotifyReply    bool                       `json:"notify_reply"`
 	Attachments    []models.MessageAttachment `json:"attachments,omitempty"`
 }
 
