@@ -582,9 +582,52 @@ paths:
           $ref: '#/components/responses/InternalError'
 
   /users/settings:
+    patch:
+      tags: [Users]
+      summary: Atualiza só a preferência de notificação ao responder
+      description: >
+        Altera o padrão da conta sem substituir as demais configurações.
+        Envia user_settings_update às conexões do próprio usuário.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [config]
+              properties:
+                config:
+                  type: object
+                  required: [notifyReply]
+                  properties:
+                    notifyReply:
+                      type: boolean
+            example:
+              config:
+                notifyReply: false
+      responses:
+        '200':
+          description: Configurações atualizadas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserSettings'
+        '400':
+          description: config.notifyReply ausente ou inválido
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
     put:
       tags: [Users]
       summary: Atualiza as configurações do usuário autenticado
+      description: >
+        Se config.notifyReply for omitido, a preferência atual é mantida.
+        Envia user_settings_update às conexões do próprio usuário.
       requestBody:
         required: true
         content:
@@ -2795,6 +2838,7 @@ paths:
         | `message_pin`    | outbound  | `{ type: "message_pin", message_id, is_pinned }` (is_pinned: true quando a mensagem foi pinada, false quando a fixação foi removida) |
         | `react_update`   | outbound  | `{ type: "react_update", message_id, emoji_id, unicode, count }` (emoji_id/unicode: um é null; count = usuários que reagiram com aquele emoji, 0 quando a última foi removida) |
         | `message_embeds_update` | outbound | `{ type: "message_embeds_update", channel_id, message_id, embeds }` (embeds: lista ATUAL de embeds da mensagem, mesma forma do campo `embeds` de `GET /channels/{channel_id}/messages`; metadados apenas, sem `image_data` — a mídia é buscada sob demanda por `GET /embeds/{embed_id}` e `GET /embeds/{embed_id}/video`. Um evento por mensagem, distribuído aos leitores do canal após o crawl em background (criação/edição), após a substituição de embeds na edição (lista vazia quando todos foram removidos) ou quando um embed compartilhado é refetchado por expiração de cache) |
+        | `user_settings_update` | unicast | `{ type: "user_settings_update", settings: UserSettings }` (após PUT ou PATCH de configurações, para todas as conexões da própria conta) |
         | `new_notification` | unicast  | `{ type: "new_notification", id, user_id, message_id, message_content }` (id: row de notificação ou UUID efêmero quando a configuração all gera evento sem row; user_id: autor da mensagem; message_content: truncado a 512 caracteres) |
         | `channel_create` | outbound  | `{ type: "channel_create", channel_id, name, channel_type, position, topic?, parent_id? }` (topic: null para canais category; parent_id: categoria do canal, null sem categoria) |
         | `channel_update` | outbound  | `{ type: "channel_update", channel_id, name, position, topic?, parent_id? }` (parent_id: categoria atual do canal, null sem categoria; vem em todo evento, inclusive quando só a categoria mudou, atualiza com role change) |
@@ -3313,6 +3357,13 @@ components:
     UserConfig:
       type: object
       properties:
+        notifyReply:
+          type: boolean
+          default: true
+          description: >
+            Padrão de quem responde para notificar o autor da mensagem original.
+            Disponível em GET /auth/whoami desde a versão 2 das configurações.
+            Contas antigas começam com true.
         theme:
           type: string
           enum: [dark, light, system]
@@ -3857,12 +3908,13 @@ components:
 
     NotifyReply:
       type: boolean
-      default: true
       description: >
         Se houver reply_to, indica se a resposta, por si só, notifica o autor
-        da mensagem respondida. Omitido no envio equivale a true. O valor
-        false não desativa menções diretas, @everyone, notificações de DM
-        nem a configuração all do canal. Definido no envio e mantido na edição.
+        da mensagem respondida. Quando omitido, usa config.notifyReply de quem
+        responde (true por padrão) ou true para webhooks. Um valor explícito
+        vale só para esta mensagem. A escolha fica gravada mesmo após edição
+        ou mudança de preferência. false não desativa menções diretas, @everyone,
+        notificações de DM nem a configuração all do canal.
 
     Message:
       type: object

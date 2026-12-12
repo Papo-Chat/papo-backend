@@ -4,7 +4,7 @@ import "time"
 
 // Esse valor se refere a versão da estrutura da configuração dos usuários
 // Ele só é atualizado quando mudamos algo nas possibilidades de configuração
-const CurrentVersion = 1
+const CurrentVersion = 2
 
 // UserSettings representa a tabela user_settings.
 type UserSettings struct {
@@ -16,6 +16,9 @@ type UserSettings struct {
 
 // UserConfig define a estrutura do JSONB config de user_settings (user_config).
 type UserConfig struct {
+	// NotifyReply é a preferência de quem responde. Clientes antigos omitem
+	// o campo ao salvar as configurações e preservam a escolha da conta.
+	NotifyReply   *bool         `json:"notifyReply,omitempty"`
 	Theme         string        `json:"theme"`
 	Notifications Notifications `json:"notifications"`
 	Display       Display       `json:"display"`
@@ -37,10 +40,10 @@ type Display struct {
 	ShowAvatars    bool   `json:"showAvatars"`
 }
 
-
 func DefaultUserConfig() UserConfig {
 	return UserConfig{
-		Theme: "system",
+		NotifyReply: new(true),
+		Theme:       "system",
 		Notifications: Notifications{
 			Enabled: true, MessagePreview: true, Sound: true, Mentions: true,
 		},

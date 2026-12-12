@@ -121,7 +121,7 @@ func TestWebhookIdentityInSearchAndNotifications(t *testing.T) {
 		AvatarURL: "/webhooks/" + webhook.ID + "/avatar",
 	}
 	message, _, err := CreateMessageAs(testCtx(), channel.ID, "", webhook.ID, &external,
-		"src_"+randHex(8), "borboleta identidade webhook", "", true, nil)
+		"src_"+randHex(8), "borboleta identidade webhook", "", nil, nil)
 	if err != nil {
 		t.Fatalf("CreateMessageAs: %v", err)
 	}

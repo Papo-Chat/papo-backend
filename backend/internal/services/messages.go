@@ -231,12 +231,12 @@ func setAttachmentThumbnails(attachments *[]models.MessageAttachment, thumbnails
 // enviar attachments no servidor e ErrAttachmentTooLarge quando um arquivo
 // excede 100MB.
 func CreateMessage(ctx context.Context, channelID, authorID, content, replyTo string, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, error) {
-	return CreateMessageWithOptions(ctx, channelID, authorID, content, replyTo, true, attachments, embeds)
+	return CreateMessageWithOptions(ctx, channelID, authorID, content, replyTo, nil, attachments, embeds)
 }
 
 // CreateMessageWithOptions permite responder sem notificar o autor de replyTo.
-// Menções no conteúdo continuam valendo.
-func CreateMessageWithOptions(ctx context.Context, channelID, authorID, content, replyTo string, notifyReply bool, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, error) {
+// Sem notifyReply vale a preferência do autor. Menções explícitas continuam valendo.
+func CreateMessageWithOptions(ctx context.Context, channelID, authorID, content, replyTo string, notifyReply *bool, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, error) {
 	message, _, err := createMessageAs(ctx, channelID, authorID, "", nil, "", content, replyTo, notifyReply, attachments, embeds)
 	return message, err
 }
@@ -256,12 +256,12 @@ func CreateMessageWithOptions(ctx context.Context, channelID, authorID, content,
 // ErrInvalidInput quando sourceID excede 200 caracteres ou content é longo
 // demais, e os mesmos erros de CreateMessage para canal/reply/attachments.
 func CreateWebhookMessage(ctx context.Context, w models.Webhook, external *models.ExternalAuthor, sourceID, content, replyTo string, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, bool, error) {
-	return CreateWebhookMessageWithOptions(ctx, w, external, sourceID, content, replyTo, true, attachments, embeds)
+	return CreateWebhookMessageWithOptions(ctx, w, external, sourceID, content, replyTo, nil, attachments, embeds)
 }
 
 // CreateWebhookMessageWithOptions aplica a mesma opção de resposta ao webhook.
 // Um retry mantém a escolha do primeiro envio.
-func CreateWebhookMessageWithOptions(ctx context.Context, w models.Webhook, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply bool, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, bool, error) {
+func CreateWebhookMessageWithOptions(ctx context.Context, w models.Webhook, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply *bool, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, bool, error) {
 	if err := validateExternalAuthor(external); err != nil {
 		return models.MessageWithAttachment{}, false, err
 	}
@@ -277,7 +277,7 @@ func CreateWebhookMessageWithOptions(ctx context.Context, w models.Webhook, exte
 // torna o POST seguro a retry: a leitura antecipada devolve a mensagem
 // existente e o ON CONFLICT cobre a corrida entre dois retries simultâneos
 // (os attachments do retry perdedor ficam órfãos e são limpos pela manutenção).
-func createMessageAs(ctx context.Context, channelID, authorID, webhookID string, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply bool, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, bool, error) {
+func createMessageAs(ctx context.Context, channelID, authorID, webhookID string, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply *bool, attachments []AttachmentInput, embeds []EmbedInput) (models.MessageWithAttachment, bool, error) {
 	if webhookID == "" && authorID == "" {
 		return models.MessageWithAttachment{}, false, ErrInvalidInput
 	}

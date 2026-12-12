@@ -569,15 +569,15 @@ func broadcastEmbedUpdates(ctx context.Context, requestID string, updates []serv
 	}
 }
 
-// parseNotifyReply preserva o comportamento dos clientes que só enviam reply_to.
-func parseNotifyReply(raw string) (bool, error) {
+// Sem notify_reply, a resposta segue a preferência da conta.
+func parseNotifyReply(raw string) (*bool, error) {
 	switch raw {
-	case "", "true":
-		return true, nil
-	case "false":
-		return false, nil
+	case "":
+		return nil, nil
+	case "true", "false":
+		return new(raw == "true"), nil
 	default:
-		return false, errors.New("notify_reply deve ser true ou false")
+		return nil, errors.New("notify_reply deve ser true ou false")
 	}
 }
 

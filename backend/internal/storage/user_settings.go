@@ -23,7 +23,8 @@ func scanUserSettings(row rowScanner) (models.UserSettings, error) {
 		return models.UserSettings{}, err
 	}
 
-	settings.Config = models.UserConfig{}
+	// Configurações anteriores à versão 2 não têm notifyReply.
+	settings.Config.NotifyReply = new(true)
 	if len(config) > 0 {
 		if err := json.Unmarshal(config, &settings.Config); err != nil {
 			return models.UserSettings{}, fmt.Errorf("falha ao decodificar configurações do usuário: %w", err)
@@ -58,11 +59,12 @@ func UpsertUserSettings(ctx context.Context, userID string, config models.UserCo
 		return models.UserSettings{}, fmt.Errorf("falha ao codificar configurações do usuário: %w", err)
 	}
 
+	// A mescla no banco preserva notifyReply quando o cliente omite o campo.
 	row := GetDB().QueryRowContext(ctx,
 		`INSERT INTO user_settings (user_id, config, version)
 		 VALUES ($1, $2, $3)
 		 ON CONFLICT (user_id) DO UPDATE
-		 SET config = EXCLUDED.config, version = $3, updated_at = NOW()
+		 SET config = user_settings.config || EXCLUDED.config, version = $3, updated_at = NOW()
 		 RETURNING `+userSettingsColumns,
 		userID, string(configJSON), models.CurrentVersion,
 	)
@@ -72,5 +74,21 @@ func UpsertUserSettings(ctx context.Context, userID string, config models.UserCo
 		return models.UserSettings{}, mapStorageError(err)
 	}
 
+	return settings, nil
+}
+
+// UpdateNotifyReply altera só a preferência de resposta, sem regravar as
+// demais configurações que outro dispositivo pode ter mudado.
+func UpdateNotifyReply(ctx context.Context, userID string, notify bool) (models.UserSettings, error) {
+	row := GetDB().QueryRowContext(ctx,
+		`UPDATE user_settings
+		 SET config = jsonb_set(config, '{notifyReply}', to_jsonb($2::boolean)),
+		     version = $3, updated_at = NOW()
+		 WHERE user_id = $1 RETURNING `+userSettingsColumns,
+		userID, notify, models.CurrentVersion)
+	settings, err := scanUserSettings(row)
+	if err != nil {
+		return models.UserSettings{}, mapStorageError(err)
+	}
 	return settings, nil
 }

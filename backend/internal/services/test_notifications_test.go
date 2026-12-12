@@ -529,7 +529,7 @@ func TestDispatchMessageNotificationsQuietReply(t *testing.T) {
 			if err != nil {
 				t.Fatalf("falha ao criar mensagem alvo: %v", err)
 			}
-			reply, err := CreateMessageWithOptions(testCtx(), tc.channelID, owner.ID, tc.content, target.ID, false, nil, nil)
+			reply, err := CreateMessageWithOptions(testCtx(), tc.channelID, owner.ID, tc.content, target.ID, new(false), nil, nil)
 			if err != nil {
 				t.Fatalf("falha ao criar resposta: %v", err)
 			}

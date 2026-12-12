@@ -59,7 +59,7 @@ func scanMessage(row rowScanner, attachmentColumns ...any) (models.Message, erro
 // anterior do fluxo de criação de mensagem) são vinculados à mensagem na
 // mesma transação do INSERT.
 func CreateMessage(ctx context.Context, channelID, authorID, content, replyTo string, attachmentIDs []string) (models.Message, error) {
-	returned, _, err := CreateMessageAs(ctx, channelID, authorID, "", nil, "", content, replyTo, true, attachmentIDs)
+	returned, _, err := CreateMessageAs(ctx, channelID, authorID, "", nil, "", content, replyTo, nil, attachmentIDs)
 	return returned, err
 }
 
@@ -69,9 +69,14 @@ func CreateMessage(ctx context.Context, channelID, authorID, content, replyTo st
 // torna o INSERT seguro a retry: em conflito, nenhum INSERT acontece e o
 // retorno é (mensagem existente, inserted=false) — o chamador devolve a
 // mensagem anterior em vez de duplicar.
-func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply bool, attachmentIDs []string) (models.Message, bool, error) {
+func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply *bool, attachmentIDs []string) (models.Message, bool, error) {
+	// A resposta guarda a escolha no momento do envio. Só consultamos a
+	// preferência do autor se não houve escolha explícita. Webhooks não têm
+	// author_id e seguem o padrão das contas antigas.
 	const insertMessage = `INSERT INTO messages(channel_id,author_id,webhook_id,external_author,external_message_id,content,reply_to,notify_reply)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+		VALUES ($1,$2,$3,$4,$5,$6,$7, COALESCE($8,
+			(SELECT (config->>'notifyReply')::boolean FROM user_settings WHERE user_id = $2),
+			true))
 		ON CONFLICT (webhook_id,external_message_id)
 		WHERE webhook_id IS NOT NULL AND external_message_id IS NOT NULL
 		DO NOTHING RETURNING ` + messageColumns
@@ -106,7 +111,7 @@ func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string,
 	if replyTo != "" {
 		replyToArg = replyTo
 	} else {
-		notifyReply = true
+		notifyReply = new(true)
 	}
 
 	args := []any{channelID, authorArg, webhookArg, externalArg, sourceArg, contentArg, replyToArg, notifyReply}
