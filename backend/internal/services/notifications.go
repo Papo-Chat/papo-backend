@@ -231,42 +231,29 @@ func MarkUserNotificationsRead(ctx context.Context, actorID, targetID string, id
 // mensagem pertença ao canal. Retorna ErrChannelNotFound quando o canal não
 // existe, ErrMessageNotFound quando a mensagem não existe ou pertence a
 // outro canal e ErrPermissionDenied quando o ator não pode ler o canal.
-func MarkChannelRead(ctx context.Context, actorID, channelID, messageID string) error {
+// Retorna a nova posição, ou nil quando a leitura não avançou.
+func MarkChannelRead(ctx context.Context, actorID, channelID, messageID string) (*models.ReadState, error) {
 	if actorID == "" || channelID == "" || messageID == "" {
-		return ErrInvalidInput
+		return nil, ErrInvalidInput
 	}
-
-	channel, err := storage.GetChannelByID(ctx, channelID)
-	if errors.Is(err, storage.ErrNotFound) {
-		return ErrChannelNotFound
-	}
-	if err != nil {
-		return err
-	}
-
-	allowed, err := userHasChannelPermission(ctx, channel, actorID, true, func(p models.ChannelPermission) bool {
-		return p.ReadChannel
-	})
-	if err != nil {
-		return err
-	}
-	if !allowed {
-		return ErrPermissionDenied
+	if err := CanReadChannel(ctx, channelID, actorID); err != nil {
+		return nil, err
 	}
 
 	message, err := storage.GetMessageByID(ctx, messageID)
 	if errors.Is(err, storage.ErrNotFound) {
-		return ErrMessageNotFound
+		return nil, ErrMessageNotFound
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if message.ChannelID != channelID {
-		return ErrMessageNotFound
+		return nil, ErrMessageNotFound
 	}
 
-	if err := storage.TouchLastReadMessage(ctx, actorID, channelID, message); err != nil {
-		return err
+	state, err := storage.TouchLastReadMessage(ctx, actorID, channelID, message)
+	if err != nil {
+		return nil, err
 	}
 
 	// Best-effort: o read já foi registrado; falhar aqui não desfaz o avanço
@@ -276,7 +263,7 @@ func MarkChannelRead(ctx context.Context, actorID, channelID, messageID string) 
 			actorID, channelID, err)
 	}
 
-	return nil
+	return state, nil
 }
 
 // NotificationDelivery é uma entrega de notificação via WebSocket

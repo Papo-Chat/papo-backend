@@ -4039,7 +4039,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	}
 
 	// primeiro touch cria a linha com a mensagem mais nova
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
 		t.Fatalf("TouchLastReadMessage retornou erro: %v", err)
 	}
 	state, err := GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4054,7 +4054,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	}
 
 	// mensagem mais antiga não regride o último read
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m1); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m1); err != nil {
 		t.Fatalf("TouchLastReadMessage (mais antiga) retornou erro: %v", err)
 	}
 	state, err = GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4066,7 +4066,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	}
 
 	// mesma mensagem de novo: sem mudança
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m3); err != nil {
 		t.Fatalf("TouchLastReadMessage (repetida) retornou erro: %v", err)
 	}
 	state, err = GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4081,7 +4081,7 @@ func TestTouchLastReadMessage(t *testing.T) {
 	if err := DeleteMessage(testCtx(), m3.ID); err != nil {
 		t.Fatalf("DeleteMessage retornou erro: %v", err)
 	}
-	if err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m2); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), reader.ID, channel.ID, m2); err != nil {
 		t.Fatalf("TouchLastReadMessage (armazenada excluída) retornou erro: %v", err)
 	}
 	state, err = GetLastReadMessage(testCtx(), reader.ID, channel.ID)
@@ -4420,7 +4420,7 @@ func TestListChannelSummariesLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMessage retornou erro: %v", err)
 	}
-	if err := TouchLastReadMessage(testCtx(), author.ID, channel.ID, message); err != nil {
+	if _, err := TouchLastReadMessage(testCtx(), author.ID, channel.ID, message); err != nil {
 		t.Fatalf("TouchLastReadMessage retornou erro: %v", err)
 	}
 

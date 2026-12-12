@@ -29,6 +29,7 @@ const (
 	EventTypeUserJoin            EventType = "user_join"
 	EventTypeReactUpdate         EventType = "react_update"
 	EventTypeNewNotification     EventType = "new_notification"
+	EventTypeReadState           EventType = "read_state"
 	EventTypeRoleAdd             EventType = "role_add"
 	EventTypeRoleRemove          EventType = "role_remove"
 	EventTypeDMUpdate            EventType = "dm_update"
@@ -400,4 +401,10 @@ type NewNotificationOutbound struct {
 	UserID         string    `json:"user_id"`
 	MessageID      string    `json:"message_id"`
 	MessageContent string    `json:"message_content"`
+}
+
+// ReadStateOutbound leva os avanços de leitura só às conexões de quem leu.
+type ReadStateOutbound struct {
+	Type  EventType          `json:"type"`
+	Reads []models.ReadState `json:"reads"`
 }

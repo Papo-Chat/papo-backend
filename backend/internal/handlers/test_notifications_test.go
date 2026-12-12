@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"papo/internal/models"
+	"papo/internal/services"
 	"papo/internal/storage"
 	"papo/internal/websocket"
 
@@ -491,6 +492,65 @@ func TestMarkChannelReadRouteOk(t *testing.T) {
 	if state.LastReadMessageID != message.ID {
 		t.Errorf("esperava last_read %s, obtive %s", message.ID, state.LastReadMessageID)
 	}
+}
+
+func readStateEvent(t *testing.T, conn *ws.Conn) []models.ReadState {
+	t.Helper()
+	var event websocket.ReadStateOutbound
+	if err := json.Unmarshal(readWSMessage(t, conn), &event); err != nil {
+		t.Fatal(err)
+	}
+	if event.Type != "read_state" || len(event.Reads) == 0 {
+		t.Fatalf("esperava read_state com leituras, obtive %+v", event)
+	}
+	return event.Reads
+}
+
+// A outra sessão recebe só os avanços da própria conta. A leitura seguinte
+// serve de referência para detectar eventos indevidos sem esperar um timeout.
+func TestMarkChannelReadSyncsAcrossSessions(t *testing.T) {
+	e := newApp()
+	userID, token, _ := newSessionUser(t)
+	second, _, err := services.CreateSessionConnection(testCtx(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherID, otherToken, _ := newSessionUser(t)
+	createServerFor(t, userID)
+	channel := createChannelFor(t, "chn_"+randHex(4))
+	first := createNotificationMessage(t, channel.ID, otherID, userID, "primeira")
+	next := createNotificationMessage(t, channel.ID, otherID, userID, "segunda")
+	last := createNotificationMessage(t, channel.ID, otherID, userID, "terceira")
+	other := openEventSocket(t, e, otherToken)
+	conn := openEventSocket(t, e, second)
+	readWSMessage(t, other) // presence_update da segunda sessão
+
+	mark := func(token string, msg models.Message) {
+		t.Helper()
+		body, _ := json.Marshal(markChannelReadRequest{MessageID: msg.ID})
+		rec := do(t, e, http.MethodPut, "/channels/"+channel.ID+"/read", body, authCookie(token))
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("esperava 204, obtive %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	check := func(conn *ws.Conn, user string, msg models.Message) {
+		t.Helper()
+		reads := readStateEvent(t, conn)
+		state, err := storage.GetLastReadMessage(testCtx(), user, channel.ID)
+		if err != nil || len(reads) != 1 || reads[0].ChannelID != channel.ID || reads[0].MessageID != msg.ID ||
+			!reads[0].MessageCreatedAt.Equal(msg.CreatedAt) || !reads[0].LastReadAt.Equal(state.LastReadAt) {
+			t.Fatalf("esperava a leitura de %s, obtive %+v, erro: %v", msg.ID, reads, err)
+		}
+	}
+
+	mark(token, next)
+	check(conn, userID, next)
+	mark(token, next)
+	mark(token, first)
+	mark(otherToken, first)
+	check(other, otherID, first)
+	mark(token, last)
+	check(conn, userID, last)
 }
 
 // TestMarkChannelReadRouteMessageNotFound garante que mensagem inexistente

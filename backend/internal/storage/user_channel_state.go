@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 
 	"papo/internal/models"
@@ -12,9 +14,11 @@ import (
 // quando a mensagem informada é mais nova que a última lida (comparação por
 // (created_at, id), a mesma ordem da listagem de mensagens); quando a
 // mensagem armazenada foi excluída, o valor avança (COALESCE para epoch).
-// A linha é criada quando não existe.
-func TouchLastReadMessage(ctx context.Context, userID, channelID string, message models.Message) error {
-	_, err := GetDB().ExecContext(ctx,
+// A linha é criada quando não existe. Sem avanço, retorna nil para que
+// uma leitura repetida ou atrasada não gere evento.
+func TouchLastReadMessage(ctx context.Context, userID, channelID string, message models.Message) (*models.ReadState, error) {
+	var state models.ReadState
+	err := GetDB().QueryRowContext(ctx,
 		`INSERT INTO user_channel_state (user_id, channel_id, last_read_message_id, last_read_at)
 		 VALUES ($1, $2, $3, NOW())
 		 ON CONFLICT (user_id, channel_id) DO UPDATE
@@ -23,14 +27,19 @@ func TouchLastReadMessage(ctx context.Context, userID, channelID string, message
 		 WHERE COALESCE(
 		         (SELECT (m.created_at, m.id) FROM messages m WHERE m.id = user_channel_state.last_read_message_id),
 		         ('epoch'::timestamptz, '00000000-0000-0000-0000-000000000000'::uuid)
- 		     ) < ($4::timestamptz, $3::uuid)`,
+		     ) < ($4::timestamptz, $3::uuid)
+		 RETURNING channel_id, last_read_message_id, last_read_at`,
 		userID, channelID, message.ID, message.CreatedAt,
-	)
+	).Scan(&state.ChannelID, &state.MessageID, &state.LastReadAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
-		return fmt.Errorf("falha ao atualizar o último read do usuário no canal: %w", err)
+		return nil, fmt.Errorf("falha ao atualizar o último read do usuário no canal: %w", err)
 	}
 
-	return nil
+	state.MessageCreatedAt = message.CreatedAt
+	return &state, nil
 }
 
 // GetLastReadMessage busca o último read do usuário no canal.

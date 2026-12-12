@@ -8880,7 +8880,7 @@ func TestListChannelsLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateMessage retornou erro: %v", err)
 	}
-	if err := storage.TouchLastReadMessage(testCtx(), owner.ID, channel.ID, message); err != nil {
+	if _, err := storage.TouchLastReadMessage(testCtx(), owner.ID, channel.ID, message); err != nil {
 		t.Fatalf("TouchLastReadMessage retornou erro: %v", err)
 	}
 
