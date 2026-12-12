@@ -141,6 +141,11 @@ func UpdateRoleHandler(baseURL string, c echo.Context) error {
 			"internal", "Erro interno", "falha ao atualizar a role")
 	}
 
+	websocket.GetHub().Broadcast(websocket.RoleUpdateOutbound{
+		Type: websocket.EventTypeRoleUpdate,
+		Role: role,
+	})
+
 	return c.JSON(http.StatusOK, role)
 }
 
@@ -172,6 +177,11 @@ func DeleteRoleHandler(baseURL string, c echo.Context) error {
 		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
 			"internal", "Erro interno", "falha ao excluir a role")
 	}
+
+	websocket.GetHub().Broadcast(websocket.RoleDeleteOutbound{
+		Type:   websocket.EventTypeRoleDelete,
+		RoleID: roleID,
+	})
 
 	return c.NoContent(http.StatusNoContent)
 }

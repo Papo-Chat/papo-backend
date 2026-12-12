@@ -314,7 +314,7 @@ Autenticação via o mesmo cookie `Auth` da API REST, validado no handshake.
 | `presence_activity` | inbound (atividade real do usuário para auto-away efêmero) |
 | `user_join` | outbound |
 | `avatar_update` | outbound |
-| `role_add`, `role_remove` | outbound |
+| `role_add`, `role_remove`, `role_update`, `role_delete` | outbound |
 | `reaction_update` | outbound |
 | `heartbeat` / `heartbeat_ack` | inbound / outbound |
 | `error` | outbound |
