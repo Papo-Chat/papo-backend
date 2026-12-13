@@ -2417,6 +2417,11 @@ paths:
         permitido é servido; embed sem vídeo, com tipo não permitido ou com
         redirect que termine fora de HTTPS → 404 (não vaza existência).
 
+        Uma recusa permanente da origem (401, 403, 404, 410 ou 451, por
+        exemplo vídeo restrito por idade ou região) também → 404: tentar de
+        novo não muda a resposta. Falhas transitórias da origem (429, 5xx,
+        timeout, erro de rede) ou relay sem capacidade → 502.
+
         O relay serve apenas arquivos de vídeo: um embed cujo `video.url` é a
         página de iframe allowlistada do provedor (YouTube, sem mime_type) não
         é servido aqui (404) — o cliente renderiza o iframe dessa URL.
@@ -2450,7 +2455,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '502':
-          description: "Mídia indisponível (falha ao buscar o vídeo na origem)"
+          description: "Mídia indisponível (falha transitória ao buscar o vídeo na origem)"
           content:
             application/problem+json:
               schema:
