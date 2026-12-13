@@ -126,6 +126,11 @@ func GetEmbedVideoHandler(baseURL string, c echo.Context) error {
 	case errors.Is(err, services.ErrEmbedNotFound):
 		return utils.SendProblem(c, baseURL, http.StatusNotFound,
 			"not-found", "Recurso não encontrado", "vídeo de embed não encontrado")
+	case errors.Is(err, services.ErrEmbedVideoRefused):
+		// Recusa permanente da origem (ex.: vídeo do X restrito por região):
+		// 404 para o cliente não oferecer "tentar de novo" para sempre.
+		return utils.SendProblem(c, baseURL, http.StatusNotFound,
+			"not-found", "Recurso não encontrado", "vídeo de embed recusado pela origem")
 	case err != nil:
 		utils.Errorf("request_id=%s falha ao abrir vídeo do embed: %v",
 			c.Request().Header.Get(echo.HeaderXRequestID), err)
