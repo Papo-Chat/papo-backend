@@ -907,9 +907,17 @@ paths:
         não consegue enviar push a esse dispositivo. O `DELETE` não valida o
         app.
 
+        No Android, `data_only: true` deixa o app decidir se exibe a
+        notificação, inclusive em segundo plano. O push vai com prioridade
+        alta, sem `notification` nem tag. A escolha vale para o token até
+        o próximo registro. Se o campo for omitido ou `false`, o FCM
+        recebe a notificação com título, corpo e dados como antes.
+
         Dados (`data`) de cada push de mensagem, todos texto:
         - sempre: `type` (`message`), `message_id`, `channel_id` e, quando
           há, `notification_id`;
+        - só com `data_only: true` e `PUSH_PREVIEW=full`: `preview`, o
+          texto da mensagem sem o prefixo com o nome de quem escreveu;
         - quem escreveu: `author_id` (usuário) ou `webhook_id` (webhook);
           `author_avatar_url`, quando há imagem;
         - com `PUBLIC_URL` definida e `PUSH_PREVIEW` `full` ou `generic`:
@@ -922,7 +930,7 @@ paths:
           `<server_url>/webhooks/<id>/avatar` ou a URL externa do autor do
           webhook). Sem isso, `author_avatar_url` é o caminho relativo
           `/webhooks/<id>/avatar` ou a URL externa, e só em webhooks.
-        O texto do corpo é cortado para a mensagem caber no limite do FCM.
+        O texto do corpo ou da prévia é cortado para caber no limite do FCM.
       requestBody:
         required: true
         content:
@@ -3024,6 +3032,10 @@ components:
         platform:
           type: string
           enum: [android, ios]
+        data_only:
+          type: boolean
+          default: false
+          description: No PUT, envia só dados ao app. Aceita true apenas no Android. Ignorado no DELETE.
         device_name:
           type: string
           maxLength: 32

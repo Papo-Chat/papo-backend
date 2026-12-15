@@ -25,7 +25,8 @@ type relayTarget struct {
 
 type relayRequest struct {
 	Targets      []relayTarget     `json:"targets"`
-	Notification map[string]string `json:"notification"`
+	Notification map[string]string `json:"notification,omitempty"`
+	Android      map[string]string `json:"android,omitempty"`
 	Data         map[string]string `json:"data"`
 }
 
@@ -51,16 +52,15 @@ func NewRelay(url, token string, timeout time.Duration) (*RelayDelivery, error) 
 func (d *RelayDelivery) Send(ctx context.Context, message Message, targets []Target) (Result, error) {
 	reqBody := relayRequest{
 		Targets: make([]relayTarget, len(targets)),
-		Notification: map[string]string{
-			"title": message.Title,
-			"body":  message.Body,
-		},
-		Data: message.Data,
+		Data:    message.Data,
 	}
-	if message.Tag != "" {
-		// Campo opcional: o relay o repassa como a tag da notificação no Android;
-		// um relay que não o conhece o ignora.
-		reqBody.Notification["tag"] = message.Tag
+	if message.DataOnly {
+		reqBody.Android = map[string]string{"priority": "high"}
+	} else {
+		reqBody.Notification = map[string]string{"title": message.Title, "body": message.Body}
+		if message.Tag != "" {
+			reqBody.Notification["tag"] = message.Tag
+		}
 	}
 	for i, t := range targets {
 		reqBody.Targets[i] = relayTarget{Token: t.Token, Platform: t.Platform}

@@ -165,6 +165,37 @@ func TestRegisterPushDeviceHandlerUpsert(t *testing.T) {
 	}
 }
 
+// Um cliente antigo que registra de novo o mesmo token volta a receber
+// notificações. Um registro inválido não muda a escolha anterior.
+func TestRegisterPushDeviceDataOnly(t *testing.T) {
+	enablePushApp(t)
+	e := newApp()
+	userID, token := registerAndLogin(t, e)
+	body := map[string]any{"token": "tok-data", "app_id": testPushAppID, "platform": "android"}
+	register := func(status int, dataOnly bool) {
+		t.Helper()
+		payload, _ := json.Marshal(body)
+		rec := do(t, e, http.MethodPut, "/users/me/push-device", payload, authCookie(token))
+		if rec.Code != status {
+			t.Fatalf("esperava %d, obtive %d (%s)", status, rec.Code, rec.Body.String())
+		}
+		devices, err := storage.ListEnabledPushDevices(context.Background(), userID)
+		if err != nil || len(devices) != 1 || devices[0].DataOnly != dataOnly {
+			t.Fatalf("esperava um dispositivo com data_only=%v, obtive %+v, erro: %v", dataOnly, devices, err)
+		}
+	}
+	register(http.StatusNoContent, false)
+	body["data_only"] = true
+	register(http.StatusNoContent, true)
+	body["platform"] = "ios"
+	register(http.StatusBadRequest, true)
+	body["platform"] = "android"
+	body["data_only"] = "true"
+	register(http.StatusBadRequest, true)
+	delete(body, "data_only")
+	register(http.StatusNoContent, false)
+}
+
 // TestRegisterPushDeviceHandlerInvalidPlatform verifica a rejeição de
 // plataforma inválida.
 func TestRegisterPushDeviceHandlerInvalidPlatform(t *testing.T) {

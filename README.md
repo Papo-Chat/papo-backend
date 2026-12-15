@@ -269,6 +269,8 @@ PUSH_FCM_CREDENTIALS=/etc/papo/papo-mobile.json
 #Relay remoto, quando a credencial fica com quem mantém o app: um par "app_id=valor" por app.
 #PUSH_FCM_RELAYS=meu-fork-123=https://relay.example.com
 #PUSH_FCM_RELAY_TOKENS=meu-fork-123=troque-este-token
+#Para dispositivos Android registrados com data_only=true, o relay precisa aceitar POST /v1/push
+#com targets, data e android.priority="high" e repassar ao FCM sem acrescentar notification.
 #O backend recusa (400 push-app-unsupported) o registro de um app sem credencial.
 #PUSH_PROVIDERS, PUSH_PROVIDER_* e FCM_RELAY_URL/FCM_RELAY_TOKEN não são mais usados.
 #Endereço público da API, como os clientes o digitam ao adicionar o servidor. Com ele (e PUSH_PREVIEW full ou generic)
