@@ -833,7 +833,7 @@ func TestMarkChannelReadOk(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	third := notificationTestMessage(t, channel.ID, owner.ID, owner.ID, "terceira")
 
-	if err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
 		t.Fatalf("MarkChannelRead retornou erro: %v", err)
 	}
 
@@ -872,10 +872,10 @@ func TestMarkChannelReadDoesNotRegress(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	second := notificationTestMessage(t, channel.ID, owner.ID, owner.ID, "segunda")
 
-	if err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channel.ID, second.ID); err != nil {
 		t.Fatalf("MarkChannelRead retornou erro: %v", err)
 	}
-	if err := MarkChannelRead(testCtx(), owner.ID, channel.ID, first.ID); err != nil {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channel.ID, first.ID); err != nil {
 		t.Fatalf("MarkChannelRead (antigo) retornou erro: %v", err)
 	}
 
@@ -907,7 +907,7 @@ func TestMarkChannelReadPermissionDenied(t *testing.T) {
 	outsider := notificationTestUser(t)
 	message := notificationTestMessage(t, channel.ID, owner.ID, owner.ID, "restrito")
 
-	if err := MarkChannelRead(testCtx(), outsider.ID, channel.ID, message.ID); !errors.Is(err, ErrPermissionDenied) {
+	if _, err := MarkChannelRead(testCtx(), outsider.ID, channel.ID, message.ID); !errors.Is(err, ErrPermissionDenied) {
 		t.Errorf("esperava ErrPermissionDenied, obtive %v", err)
 	}
 }
@@ -926,17 +926,17 @@ func TestMarkChannelReadWrongChannel(t *testing.T) {
 
 	messageB := notificationTestMessage(t, channelB.ID, owner.ID, owner.ID, "no canal B")
 
-	if err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, messageB.ID); !errors.Is(err, ErrMessageNotFound) {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, messageB.ID); !errors.Is(err, ErrMessageNotFound) {
 		t.Errorf("esperava ErrMessageNotFound, obtive %v", err)
 	}
 
 	// canal inexistente
-	if err := MarkChannelRead(testCtx(), owner.ID, "00000000-0000-0000-0000-000000000000", messageB.ID); !errors.Is(err, ErrChannelNotFound) {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, "00000000-0000-0000-0000-000000000000", messageB.ID); !errors.Is(err, ErrChannelNotFound) {
 		t.Errorf("esperava ErrChannelNotFound, obtive %v", err)
 	}
 
 	// message_id vazio
-	if err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, ""); !errors.Is(err, ErrInvalidInput) {
+	if _, err := MarkChannelRead(testCtx(), owner.ID, channelA.ID, ""); !errors.Is(err, ErrInvalidInput) {
 		t.Errorf("esperava ErrInvalidInput, obtive %v", err)
 	}
 }

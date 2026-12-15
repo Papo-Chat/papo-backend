@@ -1647,7 +1647,8 @@ paths:
         (read_channel; canal aberto ou role com a permissão; dono do servidor
         bypassa). Avança o last_read do usuário somente para frente e marca
         como lidas as notificações do usuário nesse canal até a mensagem
-        informada. Listar mensagens NÃO avança o last_read; este endpoint é o
+        informada. Só quando a posição avança, envia read_state às conexões
+        do próprio usuário. Listar mensagens NÃO avança o last_read; este endpoint é o
         ponto de registro do read (chamado quando o usuário alcança a mensagem
         mais nova do canal).
       parameters:
@@ -2807,6 +2808,7 @@ paths:
         | `message_pin`    | outbound  | `{ type: "message_pin", message_id, is_pinned }` (is_pinned: true quando a mensagem foi pinada, false quando a fixação foi removida) |
         | `react_update`   | outbound  | `{ type: "react_update", message_id, emoji_id, unicode, count }` (emoji_id/unicode: um é null; count = usuários que reagiram com aquele emoji, 0 quando a última foi removida) |
         | `message_embeds_update` | outbound | `{ type: "message_embeds_update", channel_id, message_id, embeds }` (embeds: lista ATUAL de embeds da mensagem, mesma forma do campo `embeds` de `GET /channels/{channel_id}/messages`; metadados apenas, sem `image_data` — a mídia é buscada sob demanda por `GET /embeds/{embed_id}` e `GET /embeds/{embed_id}/video`. Um evento por mensagem, distribuído aos leitores do canal após o crawl em background (criação/edição), após a substituição de embeds na edição (lista vazia quando todos foram removidos) ou quando um embed compartilhado é refetchado por expiração de cache) |
+        | `read_state` | unicast | `{ type: "read_state", reads: [{ channel_id, message_id, message_created_at, last_read_at }] }` (só para a própria conta. Para ordenar leituras do mesmo canal, compare `(message_created_at, message_id)`, como no histórico. `last_read_at` é o instante do registro. Datas em RFC 3339.) |
         | `user_settings_update` | unicast | `{ type: "user_settings_update", settings: UserSettings }` (após PUT /users/settings, para todas as conexões da própria conta) |
         | `new_notification` | unicast  | `{ type: "new_notification", id, user_id, message_id, message_content }` (id: row de notificação ou UUID efêmero quando a configuração all gera evento sem row; user_id: autor da mensagem; message_content: truncado a 512 caracteres) |
         | `channel_create` | outbound  | `{ type: "channel_create", channel_id, name, channel_type, position, topic?, parent_id? }` (topic: null para canais category; parent_id: categoria do canal, null sem categoria) |

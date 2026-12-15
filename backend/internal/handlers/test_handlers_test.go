@@ -11844,7 +11844,7 @@ func TestListChannelsRouteLastRead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar mensagem: %v", err)
 	}
-	if err := storage.TouchLastReadMessage(testCtx(), userID, channel.ID, message); err != nil {
+	if _, err := storage.TouchLastReadMessage(testCtx(), userID, channel.ID, message); err != nil {
 		t.Fatalf("falha ao registrar leitura: %v", err)
 	}
 

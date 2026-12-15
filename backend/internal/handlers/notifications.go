@@ -103,7 +103,7 @@ func MarkChannelReadHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "message_id é obrigatório")
 	}
 
-	err := services.MarkChannelRead(c.Request().Context(), userID, channelID, req.MessageID)
+	state, err := services.MarkChannelRead(c.Request().Context(), userID, channelID, req.MessageID)
 	switch {
 	case errors.Is(err, services.ErrPermissionDenied):
 		return utils.SendProblem(c, baseURL, http.StatusForbidden,
@@ -124,6 +124,12 @@ func MarkChannelReadHandler(baseURL string, c echo.Context) error {
 			"internal", "Erro interno", "falha ao registrar a leitura do canal")
 	}
 
+	if state != nil {
+		websocket.GetHub().SendToUser(userID, websocket.ReadStateOutbound{
+			Type:  websocket.EventTypeReadState,
+			Reads: []models.ReadState{*state},
+		})
+	}
 	return c.NoContent(http.StatusNoContent)
 }
 
