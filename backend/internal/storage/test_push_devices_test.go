@@ -29,22 +29,22 @@ func TestUpsertPushDeviceStoresAppID(t *testing.T) {
 	ana, bia := newTestUser(t), newTestUser(t)
 	token := "tok-" + randHex(8)
 
-	device, err := UpsertPushDevice(testCtx(), ana.ID, token, "android", "fcm", "papo-a", "Pixel")
+	device, err := UpsertPushDevice(testCtx(), ana.ID, token, "android", "fcm", "papo-a", "Pixel", true)
 	if err != nil {
 		t.Fatalf("falha em UpsertPushDevice: %v", err)
 	}
-	if device.UserID != ana.ID || device.Provider != "fcm" || device.AppID != "papo-a" || !device.Enabled {
+	if device.UserID != ana.ID || device.Provider != "fcm" || device.AppID != "papo-a" || !device.DataOnly || !device.Enabled {
 		t.Fatalf("dispositivo gravado = %+v", device)
 	}
 	if _, err := DisablePushDeviceByToken(testCtx(), token); err != nil {
 		t.Fatalf("falha em DisablePushDeviceByToken: %v", err)
 	}
 
-	device, err = UpsertPushDevice(testCtx(), bia.ID, token, "ios", "fcm", "papo-b", "iPhone")
+	device, err = UpsertPushDevice(testCtx(), bia.ID, token, "ios", "fcm", "papo-b", "iPhone", false)
 	if err != nil {
 		t.Fatalf("falha no segundo UpsertPushDevice: %v", err)
 	}
-	if device.UserID != bia.ID || device.Platform != "ios" || device.AppID != "papo-b" || !device.Enabled ||
+	if device.UserID != bia.ID || device.Platform != "ios" || device.AppID != "papo-b" || device.DataOnly || !device.Enabled ||
 		device.DeviceName == nil || *device.DeviceName != "iPhone" {
 		t.Fatalf("dispositivo atualizado = %+v", device)
 	}

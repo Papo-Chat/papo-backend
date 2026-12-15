@@ -7,9 +7,9 @@ import (
 	"papo/internal/models"
 )
 
-const pushDeviceColumns = "id, user_id, token, platform, provider, app_id, device_name, enabled, created_at, updated_at, last_seen_at"
+const pushDeviceColumns = "id, " + pushDeviceColumnsNoID
 
-const pushDeviceColumnsNoID = "user_id, token, platform, provider, app_id, device_name, enabled, created_at, updated_at, last_seen_at"
+const pushDeviceColumnsNoID = "user_id, token, platform, provider, app_id, device_name, data_only, enabled, created_at, updated_at, last_seen_at"
 
 func scanPushDevice(row rowScanner) (models.PushDevice, error) {
 	var device models.PushDevice
@@ -21,6 +21,7 @@ func scanPushDevice(row rowScanner) (models.PushDevice, error) {
 		&device.Provider,
 		&device.AppID,
 		&device.DeviceName,
+		&device.DataOnly,
 		&device.Enabled,
 		&device.CreatedAt,
 		&device.UpdatedAt,
@@ -37,21 +38,22 @@ func scanPushDevice(row rowScanner) (models.PushDevice, error) {
 // registro anterior quando o mesmo token já existe (o token é a chave de
 // identidade do dispositivo; user_id nunca vem do cliente, é o usuário
 // autenticado). updated_at e last_seen_at ficam com o tempo do banco.
-func UpsertPushDevice(ctx context.Context, userID, token, platform, provider, appID, deviceName string) (models.PushDevice, error) {
+func UpsertPushDevice(ctx context.Context, userID, token, platform, provider, appID, deviceName string, dataOnly bool) (models.PushDevice, error) {
 	row := GetDB().QueryRowContext(ctx,
-		`INSERT INTO push_devices (user_id, token, platform, provider, app_id, device_name)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+		`INSERT INTO push_devices (user_id, token, platform, provider, app_id, device_name, data_only)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7)
 		 ON CONFLICT (token) DO UPDATE
 		 SET user_id = EXCLUDED.user_id,
 				platform = EXCLUDED.platform,
 				provider = EXCLUDED.provider,
 				app_id = EXCLUDED.app_id,
 				device_name = EXCLUDED.device_name,
+				data_only = EXCLUDED.data_only,
 				enabled = TRUE,
 				updated_at = NOW(),
 				last_seen_at = NOW()
 		 RETURNING `+pushDeviceColumns,
-		userID, token, platform, provider, appID, deviceName,
+		userID, token, platform, provider, appID, deviceName, dataOnly,
 	)
 
 	device, err := scanPushDevice(row)
@@ -125,6 +127,7 @@ func ListEnabledPushDevices(ctx context.Context, userID string) ([]models.PushDe
 			&device.Provider,
 			&device.AppID,
 			&device.DeviceName,
+			&device.DataOnly,
 			&device.Enabled,
 			&device.CreatedAt,
 			&device.UpdatedAt,

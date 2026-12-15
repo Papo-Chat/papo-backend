@@ -585,6 +585,10 @@ paths:
     put:
       tags: [Users]
       summary: Atualiza as configurações do usuário autenticado
+      description: >
+        Recebe a configuração completa da conta. Se config.notifyReply for
+        omitido, a preferência atual é mantida.
+        Envia user_settings_update às conexões do próprio usuário.
       requestBody:
         required: true
         content:
@@ -903,9 +907,17 @@ paths:
         não consegue enviar push a esse dispositivo. O `DELETE` não valida o
         app.
 
+        No Android, `data_only: true` deixa o app decidir se exibe a
+        notificação, inclusive em segundo plano. O push vai com prioridade
+        alta, sem `notification` nem tag. A escolha vale para o token até
+        o próximo registro. Se o campo for omitido ou `false`, o FCM
+        recebe a notificação com título, corpo e dados como antes.
+
         Dados (`data`) de cada push de mensagem, todos texto:
         - sempre: `type` (`message`), `message_id`, `channel_id` e, quando
           há, `notification_id`;
+        - só com `data_only: true` e `PUSH_PREVIEW=full`: `preview`, o
+          texto da mensagem sem o prefixo com o nome de quem escreveu;
         - quem escreveu: `author_id` (usuário) ou `webhook_id` (webhook);
           `author_avatar_url`, quando há imagem;
         - com `PUBLIC_URL` definida e `PUSH_PREVIEW` `full` ou `generic`:
@@ -918,7 +930,7 @@ paths:
           `<server_url>/webhooks/<id>/avatar` ou a URL externa do autor do
           webhook). Sem isso, `author_avatar_url` é o caminho relativo
           `/webhooks/<id>/avatar` ou a URL externa, e só em webhooks.
-        O texto do corpo é cortado para a mensagem caber no limite do FCM.
+        O texto do corpo ou da prévia é cortado para caber no limite do FCM.
       requestBody:
         required: true
         content:
@@ -2701,6 +2713,8 @@ paths:
                 reply_to:
                   type: string
                   format: uuid
+                notify_reply:
+                  $ref: '#/components/schemas/NotifyReply'
                 embeds:
                   type: string
                   description: JSON array de embeds customizados
@@ -2838,7 +2852,7 @@ paths:
 
         | Event            | Direction | Payload                                                                           |
         | ---------        | --------- | ---------------------------------------------------------------------             |
-        | `message`        | outbound  | `{ type: "message", id, channel_id, author_id, webhook_id?, external_author?, content, reply_to?, attachments?, created_at }` (reply_to: null quando não é resposta; sem reactions/embeds/user_reactions; webhook_id/external_author presentes somente em mensagens de webhook) |
+        | `message`        | outbound  | `{ type: "message", id, channel_id, author_id, webhook_id?, external_author?, content, reply_to, notify_reply, attachments?, created_at }` (reply_to: null quando não é resposta; sem reactions/embeds/user_reactions; webhook_id/external_author presentes somente em mensagens de webhook) |
         | `message_edit`   | outbound  | `{ type: "message_edit", id, channel_id, content, edited_at }`                          |
         | `message_delete` | outbound  | `{ type: "message_delete", id, channel_id }`                                            |
         | `attachment_moderation_update` | outbound  | `{ type: "attachment_moderation_update", channel_id, message_id, attachment_id, status }` (status: sensitive; o blocked exclui a mensagem e chega como `message_delete`) |
@@ -2846,6 +2860,7 @@ paths:
         | `react_update`   | outbound  | `{ type: "react_update", message_id, emoji_id, unicode, count }` (emoji_id/unicode: um é null; count = usuários que reagiram com aquele emoji, 0 quando a última foi removida) |
         | `message_embeds_update` | outbound | `{ type: "message_embeds_update", channel_id, message_id, embeds }` (embeds: lista ATUAL de embeds da mensagem, mesma forma do campo `embeds` de `GET /channels/{channel_id}/messages`; metadados apenas, sem `image_data` — a mídia é buscada sob demanda por `GET /embeds/{embed_id}` e `GET /embeds/{embed_id}/video`. Um evento por mensagem, distribuído aos leitores do canal após o crawl em background (criação/edição), após a substituição de embeds na edição (lista vazia quando todos foram removidos) ou quando um embed compartilhado é refetchado por expiração de cache) |
         | `read_state` | unicast | `{ type: "read_state", reads: [{ channel_id, message_id, message_created_at, last_read_at }] }` (só para a própria conta. Para ordenar leituras do mesmo canal, compare `(message_created_at, message_id)`, como no histórico. `last_read_at` é o instante do registro. Datas em RFC 3339.) |
+        | `user_settings_update` | unicast | `{ type: "user_settings_update", settings: UserSettings }` (após PUT /users/settings, para todas as conexões da própria conta) |
         | `new_notification` | unicast  | `{ type: "new_notification", id, user_id, message_id, message_content }` (id: row de notificação ou UUID efêmero quando a configuração all gera evento sem row; user_id: autor da mensagem; message_content: truncado a 512 caracteres) |
         | `channel_create` | outbound  | `{ type: "channel_create", channel_id, name, channel_type, position, topic?, parent_id? }` (topic: null para canais category; parent_id: categoria do canal, null sem categoria) |
         | `channel_update` | outbound  | `{ type: "channel_update", channel_id, name, position, topic?, parent_id? }` (parent_id: categoria atual do canal, null sem categoria; vem em todo evento, inclusive quando só a categoria mudou, atualiza com role change) |
@@ -3070,6 +3085,10 @@ components:
         platform:
           type: string
           enum: [android, ios]
+        data_only:
+          type: boolean
+          default: false
+          description: No PUT, envia só dados ao app. Aceita true apenas no Android. Ignorado no DELETE.
         device_name:
           type: string
           maxLength: 32
@@ -3364,6 +3383,13 @@ components:
     UserConfig:
       type: object
       properties:
+        notifyReply:
+          type: boolean
+          default: true
+          description: >
+            Padrão de quem responde para notificar o autor da mensagem original.
+            Disponível em GET /auth/whoami desde a versão 2 das configurações.
+            Contas antigas começam com true.
         theme:
           type: string
           enum: [dark, light, system]
@@ -3700,8 +3726,8 @@ components:
        Configuração de notificação do usuário autenticado neste canal (channel_user_settings). Ausência de row equivale ao padrão only_mentions.
         off: nenhuma notificação; only_mentions: notifica apenas quando o
         usuário é mencionado diretamente, é o autor da mensagem respondida
-        (reply_to) ou o canal recebe @everyone; all: notifica toda mensagem
-        do canal.
+        (reply_to com notify_reply=true) ou o canal recebe @everyone;
+        all: notifica toda mensagem do canal.
         
 
     ChannelUserSetting:
@@ -3925,6 +3951,16 @@ components:
         permissions:
           $ref: '#/components/schemas/ChannelPermissions'
 
+    NotifyReply:
+      type: boolean
+      description: >
+        Se houver reply_to, indica se a resposta, por si só, notifica o autor
+        da mensagem respondida. Quando omitido, usa config.notifyReply de quem
+        responde (true por padrão) ou true para webhooks. Um valor explícito
+        vale só para esta mensagem. A escolha fica gravada mesmo após edição
+        ou mudança de preferência. false não desativa menções diretas, @everyone,
+        notificações de DM nem a configuração all do canal.
+
     Message:
       type: object
       nullable: true
@@ -3956,6 +3992,8 @@ components:
             Id da mensagem respondida (sempre do mesmo canal). Null quando a
             mensagem não é uma resposta. Sem FK: pode apontar para uma mensagem
             já excluída (o cliente exibe "mensagem não disponível").
+        notify_reply:
+          $ref: '#/components/schemas/NotifyReply'
         webhook_id:
           type: string
           format: uuid
@@ -4094,7 +4132,7 @@ components:
       description: >
         Última mensagem do canal em forma resumida, como exibida na listagem
         de canais (diferente do schema Message): inclui author_username e não
-        inclui channel_id, edited_at, reply_to, attachments, embeds,
+        inclui channel_id, edited_at, reply_to, notify_reply, attachments, embeds,
         reactions ou user_reactions.
       properties:
         id:
@@ -4312,6 +4350,8 @@ components:
           description: >
             Opcional. Id da mensagem respondida; deve existir e estar no mesmo
             canal.
+        notify_reply:
+          $ref: '#/components/schemas/NotifyReply'
         attachments:
           type: array
           items:

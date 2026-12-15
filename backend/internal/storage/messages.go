@@ -14,14 +14,15 @@ import (
 // messageColumns são as colunas lidas por scanMessage. webhook_id,
 // external_author e external_message_id identificam mensagens de webhook
 // (NULL para mensagens humanas).
-const messageColumns = "id, channel_id, author_id, content, created_at, edited_at, reply_to, webhook_id, external_author, external_message_id"
+const messageColumns = "id, channel_id, author_id, content, created_at, edited_at, reply_to, notify_reply, webhook_id, external_author, external_message_id"
 
 // scanMessage lê uma row de messages na ordem de messageColumns,
-// desserializando o JSONB external_author.
-func scanMessage(row rowScanner) (models.Message, error) {
+// desserializando o JSONB external_author. Nas listagens com attachments,
+// as colunas do JOIN vêm depois das colunas da mensagem.
+func scanMessage(row rowScanner, attachmentColumns ...any) (models.Message, error) {
 	var message models.Message
 	var extJSON []byte
-	err := row.Scan(
+	columns := []any{
 		&message.ID,
 		&message.ChannelID,
 		&message.AuthorID,
@@ -29,11 +30,13 @@ func scanMessage(row rowScanner) (models.Message, error) {
 		&message.CreatedAt,
 		&message.EditedAt,
 		&message.ReplyTo,
+		&message.NotifyReply,
 		&message.WebhookID,
 		&extJSON,
 		&message.ExternalMessageID,
-	)
-	if err != nil {
+	}
+	columns = append(columns, attachmentColumns...)
+	if err := row.Scan(columns...); err != nil {
 		return models.Message{}, err
 	}
 
@@ -56,7 +59,7 @@ func scanMessage(row rowScanner) (models.Message, error) {
 // anterior do fluxo de criação de mensagem) são vinculados à mensagem na
 // mesma transação do INSERT.
 func CreateMessage(ctx context.Context, channelID, authorID, content, replyTo string, attachmentIDs []string) (models.Message, error) {
-	returned, _, err := CreateMessageAs(ctx, channelID, authorID, "", nil, "", content, replyTo, attachmentIDs)
+	returned, _, err := CreateMessageAs(ctx, channelID, authorID, "", nil, "", content, replyTo, nil, attachmentIDs)
 	return returned, err
 }
 
@@ -66,9 +69,14 @@ func CreateMessage(ctx context.Context, channelID, authorID, content, replyTo st
 // torna o INSERT seguro a retry: em conflito, nenhum INSERT acontece e o
 // retorno é (mensagem existente, inserted=false) — o chamador devolve a
 // mensagem anterior em vez de duplicar.
-func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string, external *models.ExternalAuthor, sourceID, content, replyTo string, attachmentIDs []string) (models.Message, bool, error) {
-	const insertMessage = `INSERT INTO messages(channel_id,author_id,webhook_id,external_author,external_message_id,content,reply_to)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string, external *models.ExternalAuthor, sourceID, content, replyTo string, notifyReply *bool, attachmentIDs []string) (models.Message, bool, error) {
+	// A resposta guarda a escolha no momento do envio. Só consultamos a
+	// preferência do autor se não houve escolha explícita. Webhooks não têm
+	// author_id e seguem o padrão das contas antigas.
+	const insertMessage = `INSERT INTO messages(channel_id,author_id,webhook_id,external_author,external_message_id,content,reply_to,notify_reply)
+		VALUES ($1,$2,$3,$4,$5,$6,$7, COALESCE($8,
+			(SELECT (config->>'notifyReply')::boolean FROM user_settings WHERE user_id = $2),
+			true))
 		ON CONFLICT (webhook_id,external_message_id)
 		WHERE webhook_id IS NOT NULL AND external_message_id IS NOT NULL
 		DO NOTHING RETURNING ` + messageColumns
@@ -102,11 +110,13 @@ func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string,
 	var replyToArg any
 	if replyTo != "" {
 		replyToArg = replyTo
+	} else {
+		notifyReply = new(true)
 	}
 
+	args := []any{channelID, authorArg, webhookArg, externalArg, sourceArg, contentArg, replyToArg, notifyReply}
 	if len(attachmentIDs) == 0 {
-		message, err := scanMessage(GetDB().QueryRowContext(ctx, insertMessage,
-			channelID, authorArg, webhookArg, externalArg, sourceArg, contentArg, replyToArg))
+		message, err := scanMessage(GetDB().QueryRowContext(ctx, insertMessage, args...))
 		if errors.Is(err, sql.ErrNoRows) && webhookID != "" && sourceID != "" {
 			// Conflito na chave de idempotência: devolve a mensagem existente.
 			existing, readErr := GetWebhookMessage(ctx, webhookID, sourceID)
@@ -124,8 +134,7 @@ func CreateMessageAs(ctx context.Context, channelID, authorID, webhookID string,
 	}
 	defer tx.Rollback()
 
-	message, err := scanMessage(tx.QueryRowContext(ctx, insertMessage,
-		channelID, authorArg, webhookArg, externalArg, sourceArg, contentArg, replyToArg))
+	message, err := scanMessage(tx.QueryRowContext(ctx, insertMessage, args...))
 	if errors.Is(err, sql.ErrNoRows) && webhookID != "" && sourceID != "" {
 		// Conflito na chave de idempotência: devolve a mensagem existente.
 		_ = tx.Rollback()
@@ -240,8 +249,7 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 	}
 	fetch := limit + 1
 
-	query := "SELECT p.id, p.channel_id, p.author_id, p.content, p.created_at, p.edited_at, p.reply_to, p.webhook_id, p.external_author, p.external_message_id, " +
-		"a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.width, a.height, a.spoiler " +
+	query := "SELECT p.*, a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.width, a.height, a.spoiler " +
 		"FROM (SELECT " + messageColumns + " FROM messages WHERE channel_id = $1"
 	args := []any{channelID}
 	op, order := "<", "DESC"
@@ -280,7 +288,6 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 	var hasCurrent bool
 	for rows.Next() {
 		var (
-			message      models.Message
 			attachmentID *string
 			mimeType     *string
 			fileName     *string
@@ -289,19 +296,8 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 			width        *int
 			height       *int
 			spoiler      *bool
-			extJSON      []byte
 		)
-		err := rows.Scan(
-			&message.ID,
-			&message.ChannelID,
-			&message.AuthorID,
-			&message.Content,
-			&message.CreatedAt,
-			&message.EditedAt,
-			&message.ReplyTo,
-			&message.WebhookID,
-			&extJSON,
-			&message.ExternalMessageID,
+		message, err := scanMessage(rows,
 			&attachmentID,
 			&mimeType,
 			&fileName,
@@ -315,13 +311,6 @@ func ListMessagesWithAttachmentsByChannelOrdered(ctx context.Context, channelID 
 			return nil, fmt.Errorf("falha ao ler mensagem: %w", err)
 		}
 
-		if len(extJSON) > 0 {
-			var author models.ExternalAuthor
-			if err := json.Unmarshal(extJSON, &author); err != nil {
-				return nil, err
-			}
-			message.ExternalAuthor = &author
-		}
 		if !hasCurrent || current.Message.ID != message.ID {
 			if hasCurrent {
 				messages = append(messages, current)

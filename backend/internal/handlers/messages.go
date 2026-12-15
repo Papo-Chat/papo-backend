@@ -83,11 +83,11 @@ func ListMessagesHandler(baseURL string, c echo.Context) error {
 }
 
 // CreateMessageHandler implementa POST /messages (multipart/form-data).
-// Campos: channel_id (obrigatório), content (opcional), attachments
-// (arquivos, opcionais, campo repetível) e spoiler_attachments (opcional,
-// índices dos attachments marcados como spoiler). Permissão: send_messages do canal
-// (livre em canais sem roles definidas) e send_attachment no servidor quando
-// há attachments.
+// Campos: channel_id (obrigatório), content, reply_to e notify_reply
+// (opcionais), attachments (arquivos, opcionais, campo repetível) e
+// spoiler_attachments (índices dos attachments marcados como spoiler).
+// Permissão: send_messages do canal (livre em canais sem roles definidas)
+// e send_attachment no servidor quando há attachments.
 func CreateMessageHandler(baseURL string, c echo.Context) error {
 	userID, ok := c.Get(middleware.UserIDContextKey).(string)
 	if !ok || userID == "" {
@@ -107,6 +107,11 @@ func CreateMessageHandler(baseURL string, c echo.Context) error {
 	channelID := c.FormValue("channel_id")
 	content := c.FormValue("content")
 	replyTo := c.FormValue("reply_to")
+	notifyReply, err := parseNotifyReply(c.FormValue("notify_reply"))
+	if err != nil {
+		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
+			"invalid-param", "Parâmetro inválido", err.Error())
+	}
 
 	// embeds: campo JSON (string no multipart) com os embeds customizados da
 	// mensagem. O service valida os limites e rejeita source_type de link.
@@ -140,7 +145,8 @@ func CreateMessageHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", spoilerAttachmentsDetail)
 	}
 
-	message, err := services.CreateMessage(c.Request().Context(), channelID, userID, content, replyTo, inputs, embeds)
+	message, err := services.CreateMessageWithOptions(c.Request().Context(), channelID, userID,
+		content, replyTo, notifyReply, inputs, embeds)
 	switch {
 	case errors.Is(err, services.ErrInvalidInput):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
@@ -563,6 +569,18 @@ func broadcastEmbedUpdates(ctx context.Context, requestID string, updates []serv
 	}
 }
 
+// Sem notify_reply, a resposta segue a preferência da conta.
+func parseNotifyReply(raw string) (*bool, error) {
+	switch raw {
+	case "":
+		return nil, nil
+	case "true", "false":
+		return new(raw == "true"), nil
+	default:
+		return nil, errors.New("notify_reply deve ser true ou false")
+	}
+}
+
 // parseEmbedsField decodifica o campo "embeds" do multipart (uma string JSON)
 // em []services.EmbedInput. Campo ausente ou vazio → nil (mensagem sem embeds
 // customizados). Os limites são validados no service.
@@ -673,6 +691,7 @@ func publishCreatedMessage(c echo.Context, message models.MessageWithAttachment,
 		Content:        derefString(message.Content),
 		CreatedAt:      message.CreatedAt,
 		ReplyTo:        message.ReplyTo,
+		NotifyReply:    message.NotifyReply,
 		Attachments:    message.Attachments,
 	})
 	broadcastDirectConversationUpdates(c.Request().Context(), message.ChannelID)

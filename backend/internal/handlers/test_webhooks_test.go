@@ -195,13 +195,16 @@ func TestWebhookIdempotentRetryRoute(t *testing.T) {
 	ownerToken := webhookTestServer(t, e)
 	channel := createChannelFor(t, "ch_wh_"+randHex(4))
 	hook, hookToken := createWebhookViaRoute(t, e, ownerToken, channel.ID, "retry-hook")
+	targetID := storageMustCreateMessage(t, channel.ID, hook.CreatedBy)
 
 	first := doMultipartWithBearer(t, e, http.MethodPost, "/webhooks/"+hook.ID+"/messages",
-		map[string]string{"content": "primeira", "external_message_id": "dup-1"}, nil, hookToken)
+		map[string]string{
+			"content": "primeira", "external_message_id": "dup-1", "reply_to": targetID, "notify_reply": "false",
+		}, nil, hookToken)
 	if first.Code != http.StatusCreated {
 		t.Fatalf("primeiro envio: esperava 201, obtive %d", first.Code)
 	}
-	var firstMsg models.Message
+	var firstMsg replyPayload
 	if err := json.Unmarshal(first.Body.Bytes(), &firstMsg); err != nil {
 		t.Fatalf("decodificar primeira: %v", err)
 	}
@@ -211,12 +214,12 @@ func TestWebhookIdempotentRetryRoute(t *testing.T) {
 	if retry.Code != http.StatusOK {
 		t.Fatalf("retry: esperava 200, obtive %d (corpo: %s)", retry.Code, retry.Body.String())
 	}
-	var retryMsg models.Message
+	var retryMsg replyPayload
 	if err := json.Unmarshal(retry.Body.Bytes(), &retryMsg); err != nil {
 		t.Fatalf("decodificar retry: %v", err)
 	}
-	if retryMsg.ID != firstMsg.ID {
-		t.Fatalf("retry deveria devolver a mesma mensagem: %s != %s", retryMsg.ID, firstMsg.ID)
+	if retryMsg.ID != firstMsg.ID || !firstMsg.repliesTo(targetID, false) || !retryMsg.repliesTo(targetID, false) {
+		t.Error("o retry deveria preservar a resposta com notify_reply=false")
 	}
 }
 

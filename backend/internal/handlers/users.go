@@ -238,6 +238,10 @@ func UpdateSettingsHandler(baseURL string, c echo.Context) error {
 			"internal", "Erro interno", "falha ao atualizar as configurações do usuário")
 	}
 
+	websocket.GetHub().SendToUser(userID, websocket.UserSettingsUpdateOutbound{
+		Type:     websocket.EventTypeUserSettingsUpdate,
+		Settings: settings,
+	})
 	return c.JSON(http.StatusOK, settings)
 }
 

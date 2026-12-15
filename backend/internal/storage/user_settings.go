@@ -23,7 +23,8 @@ func scanUserSettings(row rowScanner) (models.UserSettings, error) {
 		return models.UserSettings{}, err
 	}
 
-	settings.Config = models.UserConfig{}
+	// Configurações anteriores à versão 2 não têm notifyReply.
+	settings.Config.NotifyReply = new(true)
 	if len(config) > 0 {
 		if err := json.Unmarshal(config, &settings.Config); err != nil {
 			return models.UserSettings{}, fmt.Errorf("falha ao decodificar configurações do usuário: %w", err)
@@ -58,11 +59,12 @@ func UpsertUserSettings(ctx context.Context, userID string, config models.UserCo
 		return models.UserSettings{}, fmt.Errorf("falha ao codificar configurações do usuário: %w", err)
 	}
 
+	// A mescla no banco preserva notifyReply quando o cliente omite o campo.
 	row := GetDB().QueryRowContext(ctx,
 		`INSERT INTO user_settings (user_id, config, version)
 		 VALUES ($1, $2, $3)
 		 ON CONFLICT (user_id) DO UPDATE
-		 SET config = EXCLUDED.config, version = $3, updated_at = NOW()
+		 SET config = user_settings.config || EXCLUDED.config, version = $3, updated_at = NOW()
 		 RETURNING `+userSettingsColumns,
 		userID, string(configJSON), models.CurrentVersion,
 	)
