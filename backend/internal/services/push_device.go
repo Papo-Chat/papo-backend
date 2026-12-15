@@ -24,6 +24,7 @@ var pushAppIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 var (
 	ErrPushTokenInvalid      = errors.New("token de push inválido")
 	ErrPushPlatformInvalid   = errors.New("plataforma inválida")
+	ErrPushDataOnlyInvalid   = errors.New("push só com dados exige Android")
 	ErrPushDeviceNameInvalid = errors.New("nome do dispositivo inválido")
 	ErrPushAppIDInvalid      = errors.New("app_id de push inválido")
 	ErrPushDeviceNotFound    = errors.New("dispositivo não encontrado")
@@ -53,7 +54,7 @@ func (e *PushAppUnsupportedError) Is(target error) bool {
 // "fcm"; appID é o app que gerou o token (no FCM, o ID do projeto Firebase) e
 // precisa estar entre os apps que o papo-push publicou em push_apps, com o
 // push ligado (USE_FCM_RELAY).
-func RegisterPushDevice(ctx context.Context, userID, token, platform, provider, appID, deviceName string) (models.PushDevice, error) {
+func RegisterPushDevice(ctx context.Context, userID, token, platform, provider, appID, deviceName string, dataOnly bool) (models.PushDevice, error) {
 	token = strings.TrimSpace(token)
 	if token == "" || len(token) > maxPushTokenLength {
 		return models.PushDevice{}, ErrPushTokenInvalid
@@ -63,6 +64,9 @@ func RegisterPushDevice(ctx context.Context, userID, token, platform, provider, 
 		// ok
 	default:
 		return models.PushDevice{}, ErrPushPlatformInvalid
+	}
+	if dataOnly && platform != "android" {
+		return models.PushDevice{}, ErrPushDataOnlyInvalid
 	}
 	deviceName = strings.TrimSpace(deviceName)
 	if len(deviceName) > maxPushDeviceNameLen {
@@ -83,7 +87,7 @@ func RegisterPushDevice(ctx context.Context, userID, token, platform, provider, 
 		return models.PushDevice{}, &PushAppUnsupportedError{Accepted: accepted}
 	}
 
-	return storage.UpsertPushDevice(ctx, userID, token, platform, provider, appID, deviceName)
+	return storage.UpsertPushDevice(ctx, userID, token, platform, provider, appID, deviceName, dataOnly)
 }
 
 // acceptedPushApps lista os apps ("provider/app_id") cujos dispositivos o

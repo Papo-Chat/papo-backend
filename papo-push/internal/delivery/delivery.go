@@ -8,8 +8,10 @@ import "context"
 // Message é a mensagem de push a ser entregue (título, corpo e dados para o app
 // abrir a conversa).
 type Message struct {
-	Title string
-	Body  string
+	// DataOnly deixa a exibição por conta do app, mesmo em segundo plano.
+	DataOnly bool
+	Title    string
+	Body     string
 	// Data são os dados enviados ao app (IDs para abrir a conversa). Chave
 	// "notification_id" é incluída apenas quando existe (eventos efêmeros
 	// não têm row de notificação). "author_id" (mensagem de usuário) ou

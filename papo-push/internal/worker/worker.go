@@ -122,7 +122,7 @@ func (w *Worker) processJob(ctx context.Context, job store.PushJob) error {
 		delivered[token] = struct{}{}
 	}
 
-	// Agrupa os alvos por app. Dispositivos de um app sem credencial são
+	// Agrupa os alvos por app e modo. Dispositivos de um app sem credencial são
 	// ignorados (não é falha nem motivo de retry): o servidor não consegue
 	// enviar a eles.
 	groups, skipped := w.groupTargets(devices, delivered)
@@ -142,22 +142,26 @@ func (w *Worker) processJob(ctx context.Context, job store.PushJob) error {
 		return w.rescheduleOrDiscard(ctx, job, delivery.Result{},
 			fmt.Errorf("falha ao decodificar o payload do job %s: %w", job.ID, err))
 	}
-	message := buildMessage(payload, w.cfg.PushPreview, job.UserID)
-
-	res, err := w.sendGroups(ctx, job.ID, message, groups)
+	res, err := w.sendGroups(ctx, job, payload, groups)
 	return w.rescheduleOrDiscard(ctx, job, res, err)
 }
 
-// appGroup são os alvos de um app.
+// O relay recebe uma só mensagem por lote. Dispositivos do mesmo app
+// podem pedir entregas diferentes.
+type groupKey struct {
+	app      config.App
+	dataOnly bool
+}
+
 type appGroup struct {
-	app     config.App
+	groupKey
 	targets []delivery.Target
 }
 
-// groupTargets separa os dispositivos ainda não entregues por app, na ordem em
-// que cada app aparece. skipped conta os dispositivos de apps sem credencial.
+// groupTargets separa os dispositivos ainda não entregues por app e modo,
+// na ordem de chegada. skipped conta os dispositivos de apps sem credencial.
 func (w *Worker) groupTargets(devices []store.PushDevice, delivered map[string]struct{}) (groups []appGroup, skipped int) {
-	index := make(map[config.App]int)
+	index := make(map[groupKey]int)
 	for _, d := range devices {
 		if _, ok := delivered[d.Token]; ok {
 			continue
@@ -167,11 +171,12 @@ func (w *Worker) groupTargets(devices []store.PushDevice, delivered map[string]s
 			skipped++
 			continue
 		}
-		i, ok := index[app]
+		key := groupKey{app: app, dataOnly: d.DataOnly}
+		i, ok := index[key]
 		if !ok {
 			i = len(groups)
-			index[app] = i
-			groups = append(groups, appGroup{app: app})
+			index[key] = i
+			groups = append(groups, appGroup{groupKey: key})
 		}
 		groups[i].targets = append(groups[i].targets, delivery.Target{Token: d.Token, Platform: d.Platform})
 	}
@@ -180,13 +185,14 @@ func (w *Worker) groupTargets(devices []store.PushDevice, delivered map[string]s
 
 // sendGroups envia cada grupo pela entrega do seu app e junta os resultados.
 // Um erro em um grupo não impede o envio dos demais; os erros são unidos.
-func (w *Worker) sendGroups(ctx context.Context, jobID string, message delivery.Message, groups []appGroup) (delivery.Result, error) {
+func (w *Worker) sendGroups(ctx context.Context, job store.PushJob, payload models.PushJobPayload, groups []appGroup) (delivery.Result, error) {
 	results := make([]delivery.Result, 0, len(groups))
 	var errs []error
 	for _, g := range groups {
+		message := buildMessage(payload, w.cfg.PushPreview, job.UserID, g.dataOnly)
 		res, err := w.deliverers[g.app].Send(ctx, message, g.targets)
 		if err != nil {
-			slog.Error("falha na entrega push", "job", jobID, "app", g.app.String(), "err", err)
+			slog.Error("falha na entrega push", "job", job.ID, "app", g.app.String(), "err", err)
 			errs = append(errs, fmt.Errorf("app %s: %w", g.app, err))
 		}
 		results = append(results, res)
@@ -273,7 +279,7 @@ const (
 // a conta pelo par), server_name, channel_type, channel_name, author_name e,
 // em author_avatar_url, a URL pública completa da imagem do autor. O modo
 // hidden sai como antes.
-func buildMessage(payload models.PushJobPayload, preview string, recipientID string) delivery.Message {
+func buildMessage(payload models.PushJobPayload, preview, recipientID string, dataOnly bool) delivery.Message {
 	withContext := preview != "hidden" && payload.ServerURL != "" && recipientID != ""
 	author := payload.Author
 	if withContext {
@@ -305,13 +311,12 @@ func buildMessage(payload models.PushJobPayload, preview string, recipientID str
 		"webhook_id":        payload.WebhookID,
 		"author_avatar_url": authorAvatar,
 	})
-	message := delivery.Message{
-		Title: author,
-		Body:  messageBody(preview, author, payload.Preview),
-		Data:  data,
-		Tag:   notificationTag(payload.ChannelID, payload.MessageID),
+	message := delivery.Message{Data: data, DataOnly: dataOnly}
+	if !dataOnly {
+		message.Title = author
+		message.Tag = notificationTag(payload.ChannelID, payload.MessageID)
 	}
-	return fitMessage(message, preview, author, payload.Preview)
+	return fitMessage(message, preview, payload.Preview)
 }
 
 // messageBody é o corpo do push conforme PUSH_PREVIEW.
@@ -339,28 +344,34 @@ func setIfPresent(data map[string]string, values map[string]string) {
 // fixo; o que sobra fica para a URL da imagem e o texto da mensagem, e o que se
 // corta é o texto (no modo full), numa fronteira de caractere. Só se nem sem
 // texto couber, a URL da imagem sai.
-func fitMessage(message delivery.Message, preview, author, text string) delivery.Message {
+func fitMessage(message delivery.Message, preview, text string) delivery.Message {
+	// O app monta a notificação a partir do texto puro. Só o modo full
+	// permite enviar o conteúdo da mensagem.
+	setText := func(s string) {
+		if !message.DataOnly {
+			message.Body = messageBody(preview, message.Title, s)
+		} else if preview == "full" {
+			message.Data["preview"] = s
+		}
+	}
+	setText(text)
 	if messageBytes(message) <= maxMessageBytes {
 		return message
 	}
 	if preview != "generic" && preview != "hidden" {
 		// Maior prefixo do texto que cabe (busca binária: o tamanho em JSON
 		// cresce com o prefixo, e escapes fazem um byte valer até seis).
-		fits := func(n int) bool {
-			candidate := message
-			candidate.Body = messageBody(preview, author, truncateBytes(text, n))
-			return messageBytes(candidate) <= maxMessageBytes
-		}
 		low, high := 0, len(text)
 		for low < high {
 			mid := (low + high + 1) / 2
-			if fits(mid) {
+			setText(truncateBytes(text, mid))
+			if messageBytes(message) <= maxMessageBytes {
 				low = mid
 			} else {
 				high = mid - 1
 			}
 		}
-		message.Body = messageBody(preview, author, truncateBytes(text, low))
+		setText(truncateBytes(text, low))
 		if messageBytes(message) <= maxMessageBytes {
 			return message
 		}

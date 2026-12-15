@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -5402,7 +5403,7 @@ func TestWhoamiHandlerSuccess(t *testing.T) {
 	if resp.Settings.Version != models.CurrentVersion {
 		t.Errorf("esperava settings.version %d, obtive %d", models.CurrentVersion, resp.Settings.Version)
 	}
-	if resp.Settings.Config != models.DefaultUserConfig() {
+	if !reflect.DeepEqual(resp.Settings.Config, models.DefaultUserConfig()) {
 		t.Errorf("esperava settings.config padrão, obtive %+v", resp.Settings.Config)
 	}
 }
@@ -6426,7 +6427,8 @@ func TestUpdateSettingsHandlerSuccess(t *testing.T) {
 	}
 
 	config := models.UserConfig{
-		Theme: "dark",
+		NotifyReply: new(true),
+		Theme:       "dark",
 		Notifications: models.Notifications{
 			Enabled:        true,
 			MessagePreview: true,
@@ -6462,7 +6464,7 @@ func TestUpdateSettingsHandlerSuccess(t *testing.T) {
 	if resp.Version != models.CurrentVersion {
 		t.Errorf("esperava version %d, obtive %d", models.CurrentVersion, resp.Version)
 	}
-	if resp.Config != config {
+	if !reflect.DeepEqual(resp.Config, config) {
 		t.Errorf("config não confere:\n got  %+v\n want %+v", resp.Config, config)
 	}
 	if resp.UpdatedAt.IsZero() {
@@ -6474,7 +6476,7 @@ func TestUpdateSettingsHandlerSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetUserSettings retornou erro: %v", err)
 	}
-	if stored.Config != config {
+	if !reflect.DeepEqual(stored.Config, config) {
 		t.Errorf("config persistido não confere:\n got  %+v\n want %+v", stored.Config, config)
 	}
 }

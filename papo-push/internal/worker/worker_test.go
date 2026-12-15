@@ -67,12 +67,13 @@ func (f *fakeStore) DisablePushDeviceByToken(_ context.Context, token string) (i
 
 // fakeDelivery responde por token (padrão: sent) e guarda os tokens recebidos.
 type fakeDelivery struct {
-	status map[string]delivery.Status
-	err    error
-	calls  [][]string
+	status   map[string]delivery.Status
+	err      error
+	calls    [][]string
+	messages []delivery.Message
 }
 
-func (f *fakeDelivery) Send(_ context.Context, _ delivery.Message, targets []delivery.Target) (delivery.Result, error) {
+func (f *fakeDelivery) Send(_ context.Context, msg delivery.Message, targets []delivery.Target) (delivery.Result, error) {
 	if f.err != nil {
 		// Falha total do envio (ex.: relay fora do ar): nada foi entregue.
 		return delivery.Result{}, f.err
@@ -88,6 +89,7 @@ func (f *fakeDelivery) Send(_ context.Context, _ delivery.Message, targets []del
 		results = append(results, delivery.TargetResult{Token: tg.Token, Status: status})
 	}
 	f.calls = append(f.calls, tokens)
+	f.messages = append(f.messages, msg)
 	return delivery.NewTestResult(results...), nil
 }
 
@@ -146,6 +148,29 @@ func TestProcessJobRoutesByApp(t *testing.T) {
 	}
 	if got := sorted(s.merged); !reflect.DeepEqual(got, []string{"a1", "a2", "b1"}) {
 		t.Errorf("tokens entregues = %v", got)
+	}
+}
+
+// O mesmo app pode ter versões que exibem a notificação e versões que
+// deixam o Android exibir. Cada lote recebe só o formato que pediu.
+func TestProcessJobSeparatesDataOnly(t *testing.T) {
+	d := device("novo", "papo")
+	d.DataOnly = true
+	s := &fakeStore{devices: []store.PushDevice{device("a", "papo"), d, device("b", "papo")}}
+	fcm := &fakeDelivery{}
+	w := newTestWorker(s, map[string]delivery.Delivery{"papo": fcm})
+	if err := w.processJob(context.Background(), job()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fcm.calls, [][]string{{"a", "b"}, {"novo"}}) {
+		t.Fatalf("lotes inesperados: %v", fcm.calls)
+	}
+	normal, data := fcm.messages[0], fcm.messages[1]
+	if normal.DataOnly || normal.Body != "Ana: oi" || normal.Tag != "papo:c1:m1" || normal.Data["preview"] != "" {
+		t.Fatalf("notificação alterada: %+v", normal)
+	}
+	if !data.DataOnly || data.Data["preview"] != "oi" || data.Title != "" || data.Body != "" || data.Tag != "" {
+		t.Fatalf("push só com dados: %+v", data)
 	}
 }
 

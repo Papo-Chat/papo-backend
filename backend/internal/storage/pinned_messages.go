@@ -3,7 +3,6 @@ package storage
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -125,16 +124,12 @@ func UnpinMessage(ctx context.Context, channelID, messageID string) (bool, error
 // webhook carregam a atribuição externa (webhook_id/external_author), como na
 // listagem normal do canal.
 func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID string) ([]models.MessageWithAttachment, error) {
-	query := "SELECT p.id, p.channel_id, p.author_id, p.content, p.created_at, p.edited_at, p.reply_to, p.webhook_id, p.external_author, p.external_message_id, " +
-		"a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.spoiler " +
-		"FROM (SELECT msg.id, msg.channel_id, msg.author_id, msg.content, msg.created_at, msg.edited_at, msg.reply_to, " +
-		"msg.webhook_id, msg.external_author, msg.external_message_id, pm.pinned_at " +
-		"FROM messages msg " +
-		"JOIN pinned_messages pm ON pm.message_id = msg.id AND pm.channel_id = msg.channel_id " +
-		"WHERE msg.channel_id = $1) p " +
+	query := "SELECT p.*, a.id, m.mime_type, a.original_file_name, m.size_bytes, a.created_at, a.spoiler " +
+		"FROM (SELECT " + messageColumns + " FROM messages WHERE channel_id = $1) p " +
+		"JOIN pinned_messages pm ON pm.message_id = p.id AND pm.channel_id = p.channel_id " +
 		"LEFT JOIN attachments a ON a.messages_id = p.id " +
 		"LEFT JOIN media m ON m.sha_hash = a.media_sha_hash " +
-		"ORDER BY p.pinned_at, p.id, a.created_at, a.id"
+		"ORDER BY pm.pinned_at, p.id, a.created_at, a.id"
 
 	rows, err := GetDB().QueryContext(ctx, query, channelID)
 	if err != nil {
@@ -147,26 +142,14 @@ func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID s
 	var hasCurrent bool
 	for rows.Next() {
 		var (
-			message      models.Message
 			attachmentID *string
 			mimeType     *string
 			fileName     *string
 			sizeBytes    *int64
 			attachmentAt *time.Time
 			spoiler      *bool
-			extJSON      []byte
 		)
-		err := rows.Scan(
-			&message.ID,
-			&message.ChannelID,
-			&message.AuthorID,
-			&message.Content,
-			&message.CreatedAt,
-			&message.EditedAt,
-			&message.ReplyTo,
-			&message.WebhookID,
-			&extJSON,
-			&message.ExternalMessageID,
+		message, err := scanMessage(rows,
 			&attachmentID,
 			&mimeType,
 			&fileName,
@@ -176,14 +159,6 @@ func ListPinnedMessagesWithAttachmentsByChannel(ctx context.Context, channelID s
 		)
 		if err != nil {
 			return nil, fmt.Errorf("falha ao ler mensagem pinada: %w", err)
-		}
-
-		if len(extJSON) > 0 {
-			var author models.ExternalAuthor
-			if err := json.Unmarshal(extJSON, &author); err != nil {
-				return nil, err
-			}
-			message.ExternalAuthor = &author
 		}
 
 		if !hasCurrent || current.Message.ID != message.ID {

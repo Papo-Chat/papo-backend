@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -879,7 +880,7 @@ func TestWhoami(t *testing.T) {
 	if settings.Version != models.CurrentVersion {
 		t.Errorf("esperava settings.version %d, obtive %d", models.CurrentVersion, settings.Version)
 	}
-	if settings.Config != models.DefaultUserConfig() {
+	if !reflect.DeepEqual(settings.Config, models.DefaultUserConfig()) {
 		t.Errorf("esperava settings.config padrão, obtive %+v", settings.Config)
 	}
 	if settings.UpdatedAt.IsZero() {
@@ -928,7 +929,8 @@ func TestWhoamiReflectsSettingsUpdate(t *testing.T) {
 	}
 
 	config := models.UserConfig{
-		Theme: "dark",
+		NotifyReply: new(true),
+		Theme:       "dark",
 		Notifications: models.Notifications{
 			Enabled:        true,
 			MessagePreview: true,
@@ -950,7 +952,7 @@ func TestWhoamiReflectsSettingsUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Whoami retornou erro: %v", err)
 	}
-	if settings.Config != config {
+	if !reflect.DeepEqual(settings.Config, config) {
 		t.Errorf("config não confere:\n got  %+v\n want %+v", settings.Config, config)
 	}
 }
@@ -2017,7 +2019,8 @@ func TestUpdateSettings(t *testing.T) {
 	}
 
 	config := models.UserConfig{
-		Theme: "dark",
+		NotifyReply: new(true),
+		Theme:       "dark",
 		Notifications: models.Notifications{
 			Enabled:        true,
 			MessagePreview: true,
@@ -2042,7 +2045,7 @@ func TestUpdateSettings(t *testing.T) {
 	if settings.Version != models.CurrentVersion {
 		t.Errorf("esperava version %d, obtive %d", models.CurrentVersion, settings.Version)
 	}
-	if settings.Config != config {
+	if !reflect.DeepEqual(settings.Config, config) {
 		t.Errorf("config não confere:\n got  %+v\n want %+v", settings.Config, config)
 	}
 	if settings.UpdatedAt.IsZero() {
@@ -2054,7 +2057,7 @@ func TestUpdateSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetUserSettings retornou erro: %v", err)
 	}
-	if stored.Config != config {
+	if !reflect.DeepEqual(stored.Config, config) {
 		t.Errorf("config persistido não confere:\n got  %+v\n want %+v", stored.Config, config)
 	}
 
@@ -2067,14 +2070,14 @@ func TestUpdateSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateSettings (segunda atualização) retornou erro: %v", err)
 	}
-	if again.Config != updated {
+	if !reflect.DeepEqual(again.Config, updated) {
 		t.Errorf("config atualizado não confere:\n got  %+v\n want %+v", again.Config, updated)
 	}
 	stored, err = storage.GetUserSettings(testCtx(), user.ID)
 	if err != nil {
 		t.Fatalf("GetUserSettings retornou erro: %v", err)
 	}
-	if stored.Config != updated {
+	if !reflect.DeepEqual(stored.Config, updated) {
 		t.Errorf("config persistido após atualização não confere:\n got  %+v\n want %+v", stored.Config, updated)
 	}
 }
@@ -2086,7 +2089,8 @@ func TestUpdateSettingsInvalidConfig(t *testing.T) {
 	}
 
 	valid := models.UserConfig{
-		Theme: "dark",
+		NotifyReply: new(true),
+		Theme:       "dark",
 		Display: models.Display{
 			FontSize:       "medium",
 			MessageDensity: "normal",
@@ -2124,7 +2128,7 @@ func TestUpdateSettingsInvalidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetUserSettings retornou erro: %v", err)
 	}
-	if stored.Config != valid {
+	if !reflect.DeepEqual(stored.Config, valid) {
 		t.Errorf("config persistido mudou após tentativa inválida:\n got  %+v\n want %+v", stored.Config, valid)
 	}
 }
