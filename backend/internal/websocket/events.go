@@ -32,6 +32,7 @@ const (
 	EventTypeRoleAdd             EventType = "role_add"
 	EventTypeRoleRemove          EventType = "role_remove"
 	EventTypeDMUpdate            EventType = "dm_update"
+	EventTypeUserSettingsUpdate  EventType = "user_settings_update"
 	EventTypeEmojiCreated        EventType = "emoji_created"
 	// Eventos de voz (canais type "voice" + SFU). Inbound: client → server.
 	// Outbound: voice_joined, voice_answer, voice_ice_candidate,
@@ -191,6 +192,7 @@ type MessageOutbound struct {
 	Content        string                     `json:"content"`
 	CreatedAt      time.Time                  `json:"created_at"`
 	ReplyTo        *string                    `json:"reply_to"`
+	NotifyReply    bool                       `json:"notify_reply"`
 	Attachments    []models.MessageAttachment `json:"attachments,omitempty"`
 }
 
@@ -361,6 +363,13 @@ type EmojiSummary struct {
 	Format    string    `json:"format"`
 	CreatedBy *string   `json:"created_by"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// UserSettingsUpdateOutbound sincroniza as configurações apenas entre as
+// conexões do próprio usuário.
+type UserSettingsUpdateOutbound struct {
+	Type     EventType           `json:"type"`
+	Settings models.UserSettings `json:"settings"`
 }
 
 // DMUpdateOutbound atualiza a representação de uma conversa direta para o

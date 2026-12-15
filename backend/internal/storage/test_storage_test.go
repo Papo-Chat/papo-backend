@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -352,7 +353,7 @@ func TestCreateUser(t *testing.T) {
 	if settings.Version != models.CurrentVersion {
 		t.Errorf("esperava settings.version = %d, obtive %d", models.CurrentVersion, settings.Version)
 	}
-	if settings.Config != models.DefaultUserConfig() {
+	if !reflect.DeepEqual(settings.Config, models.DefaultUserConfig()) {
 		t.Errorf("esperava settings.config padrão, obtive %+v", settings.Config)
 	}
 	if settings.UpdatedAt.IsZero() {
@@ -2325,7 +2326,7 @@ func TestGetUserSettings(t *testing.T) {
 	if settings.Version != models.CurrentVersion {
 		t.Errorf("esperava version %d, obtive %d", models.CurrentVersion, settings.Version)
 	}
-	if settings.Config != models.DefaultUserConfig() {
+	if !reflect.DeepEqual(settings.Config, models.DefaultUserConfig()) {
 		t.Errorf("esperava config Padrão, obtive %+v", settings.Config)
 	}
 	if settings.UpdatedAt.IsZero() {
@@ -2340,7 +2341,8 @@ func TestGetUserSettings(t *testing.T) {
 func TestUpsertUserSettings(t *testing.T) {
 	user := newTestUser(t)
 	config := models.UserConfig{
-		Theme: "dark",
+		NotifyReply: new(true),
+		Theme:       "dark",
 		Notifications: models.Notifications{
 			Enabled:        true,
 			MessagePreview: true,
@@ -2363,7 +2365,7 @@ func TestUpsertUserSettings(t *testing.T) {
 	if updated.UserID != user.ID {
 		t.Errorf("esperava user_id %s, obtive %s", user.ID, updated.UserID)
 	}
-	if updated.Config != config {
+	if !reflect.DeepEqual(updated.Config, config) {
 		t.Errorf("config não confere:\n got  %+v\n want %+v", updated.Config, config)
 	}
 	if updated.UpdatedAt.IsZero() {
@@ -2375,7 +2377,7 @@ func TestUpsertUserSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetUserSettings retornou erro: %v", err)
 	}
-	if stored.Config != config {
+	if !reflect.DeepEqual(stored.Config, config) {
 		t.Errorf("config persistido não confere:\n got  %+v\n want %+v", stored.Config, config)
 	}
 
@@ -2388,8 +2390,32 @@ func TestUpsertUserSettings(t *testing.T) {
 	if created.UserID != newUser.ID {
 		t.Errorf("esperava user_id %s, obtive %s", newUser.ID, created.UserID)
 	}
-	if created.Config != config {
+	if !reflect.DeepEqual(created.Config, config) {
 		t.Errorf("config criado não confere:\n got  %+v\n want %+v", created.Config, config)
+	}
+}
+
+// O padrão continua ligado para quem já tinha uma conta antes de notifyReply.
+func TestNotifyReplyLegacySettings(t *testing.T) {
+	user := newTestUser(t)
+	_ = newTestServer(t, nil)
+	channel := newTestChannel(t)
+	_, err := GetDB().ExecContext(testCtx(),
+		"UPDATE user_settings SET version = 1, config = config - 'notifyReply' WHERE user_id = $1", user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := GetUserSettings(testCtx(), user.ID)
+	if err != nil || settings.Config.NotifyReply == nil || !*settings.Config.NotifyReply {
+		t.Fatalf("esperava notifyReply=true na conta antiga, erro: %v", err)
+	}
+	target, err := CreateMessage(testCtx(), channel.ID, user.ID, "alvo", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := CreateMessage(testCtx(), channel.ID, user.ID, "resposta", target.ID, nil)
+	if err != nil || !reply.NotifyReply {
+		t.Fatalf("esperava notify_reply=true na resposta, erro: %v", err)
 	}
 }
 
