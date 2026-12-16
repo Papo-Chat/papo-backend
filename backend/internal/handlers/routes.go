@@ -103,6 +103,9 @@ func RegisterUserRoutes(e *echo.Echo, cfg *config.Config) {
 	e.DELETE("/users/me/push-device", func(c echo.Context) error {
 		return RemovePushDeviceHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
+	e.GET("/users/:user_id/ban/preview", func(c echo.Context) error {
+		return PreviewBanHandler(cfg.BaseURL, c)
+	}, middleware.JWTMiddleware, middleware.RequireServerOwnerOrManageServer())
 	e.PUT("/users/:user_id/ban", func(c echo.Context) error {
 		return BanUserHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware, middleware.RequireServerOwnerOrManageServer())
@@ -161,6 +164,9 @@ func RegisterChannelRoutes(e *echo.Echo, cfg *config.Config) {
 	}, middleware.JWTMiddleware, middleware.RequireManageChannels())
 	e.POST("/channels/:channel_id/user/:user_id/settings", func(c echo.Context) error {
 		return UpdateChannelUserSettingHandler(cfg.BaseURL, c)
+	}, middleware.JWTMiddleware)
+	e.PUT("/channels/read", func(c echo.Context) error {
+		return MarkChannelsReadHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
 	e.PUT("/channels/:channel_id/read", func(c echo.Context) error {
 		return MarkChannelReadHandler(cfg.BaseURL, c)

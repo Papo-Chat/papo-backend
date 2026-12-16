@@ -18,3 +18,9 @@ type ReadState struct {
 	MessageCreatedAt time.Time `json:"message_created_at"`
 	LastReadAt       time.Time `json:"last_read_at"`
 }
+
+// ChannelRead identifica até qual mensagem o usuário leu um canal.
+type ChannelRead struct {
+	ChannelID string `json:"channel_id"`
+	MessageID string `json:"message_id"`
+}

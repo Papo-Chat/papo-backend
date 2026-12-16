@@ -28,6 +28,22 @@ import (
 // não vazar a existência do embed).
 var ErrEmbedNotFound = errors.New("embed não encontrado")
 
+// ErrEmbedVideoRefused indica que a origem recusou o vídeo do embed de forma
+// permanente (401, 403, 404, 410 ou 451: vídeo removido, restrito por idade,
+// região ou motivo legal). Tentar de novo não muda a resposta, então o
+// endpoint responde 404 em vez de 502.
+var ErrEmbedVideoRefused = errors.New("vídeo do embed recusado pela origem")
+
+// embedVideoRefusalStatuses são os status da origem que OpenEmbedVideo trata
+// como recusa permanente. 429, 5xx e falhas de rede seguem transitórios.
+var embedVideoRefusalStatuses = map[int]bool{
+	http.StatusUnauthorized:               true,
+	http.StatusForbidden:                  true,
+	http.StatusNotFound:                   true,
+	http.StatusGone:                       true,
+	http.StatusUnavailableForLegalReasons: true,
+}
+
 // Limites de embed (IMPLEMENTACAO_EMBEDS.md §5). Aplicados aos embeds
 // customizados na validação e aos metadados externos antes de persistir.
 //
@@ -1207,8 +1223,10 @@ func GetEmbed(ctx context.Context, embedID, userID string) (models.Embed, error)
 // diretamente; isso evita o 403 de hotlink/referrer.
 //
 // O vídeo é aceito somente com HTTPS e MIME type do allowlist; um redirect que
-// termine em http (downgrade) ou num MIME que não é vídeo é rejeitado. O caller
-// deve fechar resp.Body e chamar release.
+// termine em http (downgrade) ou num MIME que não é vídeo é rejeitado. Uma
+// recusa permanente da origem (embedVideoRefusalStatuses) vira
+// ErrEmbedVideoRefused; qualquer outro status fora de 200/206/416 vira
+// *utils.HTTPStatusError. O caller deve fechar resp.Body e chamar release.
 func OpenEmbedVideo(
 	ctx context.Context,
 	embedID, userID, rangeHeader string,
@@ -1276,6 +1294,9 @@ func OpenEmbedVideo(
 		resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
 		resp.Body.Close()
 		release()
+		if embedVideoRefusalStatuses[resp.StatusCode] {
+			return nil, nil, fmt.Errorf("%w: status %d", ErrEmbedVideoRefused, resp.StatusCode)
+		}
 		return nil, nil, &utils.HTTPStatusError{Status: resp.StatusCode}
 	}
 

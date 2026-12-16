@@ -975,10 +975,93 @@ func ownerTokenFor(t *testing.T, e *echo.Echo) (string, string) {
 func cleanupBan(t *testing.T, userID string) {
 	t.Helper()
 	t.Cleanup(func() {
-		if _, err := storage.SetUserBanned(context.Background(), userID, false); err != nil {
+		if _, err := storage.SetUserBanned(context.Background(), userID, false, false); err != nil {
 			t.Errorf("falha ao desbanir usuário no cleanup: %v", err)
 		}
 	})
+}
+
+func TestBanPreview(t *testing.T) {
+	e := newApp()
+	ownerID, ownerToken := ownerTokenFor(t, e)
+	adminID, adminToken := registerAndLogin(t, e)
+	memberID, memberToken := registerAndLogin(t, e)
+	targetID, _ := registerAndLogin(t, e)
+	cleanupBan(t, targetID)
+	role := createRoleFor(t, models.RolePermissions{ManageServer: true})
+	assignRoleToUser(t, adminID, role.ID)
+
+	ip := newRandomIP()
+	for _, id := range []string{ownerID, adminID, memberID, targetID} {
+		if err := storage.UpdateUserLastIP(testCtx(), id, ip); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	path := "/users/" + targetID + "/ban"
+	rec := do(t, e, http.MethodGet, path+"/preview", nil, authCookie(adminToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("prévia: %d %s", rec.Code, rec.Body.String())
+	}
+	if bytes.Contains(rec.Body.Bytes(), []byte(ip)) || bytes.Contains(rec.Body.Bytes(), []byte("last_ip")) {
+		t.Fatal("a prévia não deve revelar o IP")
+	}
+	var preview models.BanPreview
+	if err := json.Unmarshal(rec.Body.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Affected) != 1 || preview.Affected[0].ID != memberID || preview.Affected[0].Username == "" {
+		t.Fatalf("esperava só o membro afetado, obtive %+v", preview.Affected)
+	}
+	if len(preview.Exempt) != 2 || preview.Exempt[0].Username >= preview.Exempt[1].Username {
+		t.Fatalf("esperava dono e administrador em ordem de username, obtive %+v", preview.Exempt)
+	}
+	for _, account := range preview.Exempt {
+		if account.ID != ownerID && account.ID != adminID {
+			t.Fatalf("isenção inesperada: %+v", account)
+		}
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); err != nil {
+		t.Fatalf("a prévia revogou a sessão: %v", err)
+	}
+
+	// Entre a prévia e a confirmação, o membro recebeu manage_server.
+	assignRoleToUser(t, memberID, role.ID)
+	rec = do(t, e, http.MethodPut, path, newBanBody(targetID, true), authCookie(ownerToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ban: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); err != nil {
+		t.Fatalf("o banimento ignorou a nova permissão: %v", err)
+	}
+}
+
+func TestBanPreviewAccess(t *testing.T) {
+	e := newApp()
+	ownerID, ownerToken := ownerTokenFor(t, e)
+	memberID, memberToken := registerAndLogin(t, e)
+	if err := storage.UpdateUserLastIP(testCtx(), memberID, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target string
+		cookie *http.Cookie
+		status int
+	}{
+		{memberID, nil, http.StatusUnauthorized},
+		{memberID, authCookie(memberToken), http.StatusForbidden},
+		{ownerID, authCookie(ownerToken), http.StatusConflict},
+		{randUUID(), authCookie(ownerToken), http.StatusNotFound},
+		{memberID, authCookie(ownerToken), http.StatusOK},
+	} {
+		rec := do(t, e, http.MethodGet, "/users/"+tc.target+"/ban/preview", nil, tc.cookie)
+		if rec.Code != tc.status {
+			t.Fatalf("esperava %d, obtive %d: %s", tc.status, rec.Code, rec.Body.String())
+		}
+		if tc.status == http.StatusOK && strings.TrimSpace(rec.Body.String()) != `{"affected":[],"exempt":[]}` {
+			t.Errorf("sem IP esperava listas vazias, obtive %s", rec.Body.String())
+		}
+	}
 }
 
 // TestBanRouteOwnerBansUser garante que o dono de um servidor consegue banir
@@ -1017,18 +1100,21 @@ func TestBanRouteOwnerBansUser(t *testing.T) {
 // banimento.
 func TestBanRouteOwnerUnbansUser(t *testing.T) {
 	e := newApp()
-	ownerID, ownerToken := ownerTokenFor(t, e)
-	// O teste usa o mesmo IP remoto por padrão para todas as requisições;
-	// mantenha o dono em outro IP para que o banimento do alvo não revogue
-	// também a sessão usada para validar o unban.
-	if err := storage.UpdateUserLastIP(context.Background(), ownerID, "203.0.113.11"); err != nil {
-		t.Fatalf("falha ao configurar IP do dono: %v", err)
-	}
+	_, ownerToken := ownerTokenFor(t, e)
 	targetID, _ := registerAndLogin(t, e)
 	cleanupBan(t, targetID)
 
+	conn := openEventSocket(t, e, ownerToken)
 	if rec := do(t, e, http.MethodPut, "/users/"+targetID+"/ban", newBanBody(targetID, true), authCookie(ownerToken)); rec.Code != http.StatusOK {
 		t.Fatalf("ban: esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
+	}
+
+	// O dono continua conectado e pode desbanir pelo mesmo IP.
+	if err := conn.WriteJSON(map[string]string{"type": "heartbeat"}); err != nil {
+		t.Fatal(err)
+	}
+	if data := readWSMessage(t, conn); !bytes.Contains(data, []byte(`"heartbeat_ack"`)) {
+		t.Fatalf("esperava heartbeat_ack, obtive %s", data)
 	}
 
 	rec := do(t, e, http.MethodPut, "/users/"+targetID+"/ban", newBanBody(targetID, false), authCookie(ownerToken))
@@ -1051,18 +1137,62 @@ func TestBanRouteWithManageServerRole(t *testing.T) {
 	e := newApp()
 	ownerID, _ := registerAndLogin(t, e)
 	actorID, actorToken := registerAndLogin(t, e)
-	targetID, _ := registerAndLogin(t, e)
+	targetID, targetToken := registerAndLogin(t, e)
 	cleanupBan(t, targetID)
 
 	createServerFor(t, ownerID)
 	role := createRoleFor(t, models.RolePermissions{ManageServer: true})
 	assignRoleToUser(t, actorID, role.ID)
+	assignRoleToUser(t, targetID, role.ID) // A isenção não vale para o alvo direto.
 
+	memberID, memberToken := registerAndLogin(t, e)
+	conn := openEventSocket(t, e, memberToken)
 	rec := do(t, e, http.MethodPut, "/users/"+targetID+"/ban", newBanBody(targetID, true), authCookie(actorToken))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("esperava status 200, obtive %d (corpo: %s)", rec.Code, rec.Body.String())
 	}
+	if err := storage.CheckUserConnection(testCtx(), actorID, utils.HashToken(actorToken)); err != nil {
+		t.Fatalf("sessão de quem baniu: %v", err)
+	}
+	if err := storage.CheckUserConnection(testCtx(), targetID, utils.HashToken(targetToken)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("a sessão do alvo deveria ser revogada, obtive %v", err)
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("a sessão do membro do mesmo IP deveria ser revogada, obtive %v", err)
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); !ws.IsCloseError(err, ws.CloseNormalClosure) {
+		t.Fatalf("esperava o fechamento do websocket do membro, obtive %v", err)
+	}
+}
+
+func TestBanRouteAccountOnly(t *testing.T) {
+	e := newApp()
+	_, ownerToken := ownerTokenFor(t, e)
+	targetID, targetToken := registerAndLogin(t, e)
+	cleanupBan(t, targetID)
+	memberID, memberToken := registerAndLogin(t, e)
+	conn := openEventSocket(t, e, targetToken)
+
+	path := "/users/" + targetID + "/ban"
+	body := []byte(`{"ban_state":true,"ban_ip":false}`)
+	rec := do(t, e, http.MethodPut, path, body, authCookie(ownerToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ban: %d %s", rec.Code, rec.Body.String())
+	}
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, _, err := conn.ReadMessage(); !ws.IsCloseError(err, ws.CloseNormalClosure) {
+		t.Fatalf("esperava o fechamento do websocket do alvo, obtive %v", err)
+	}
+	banned, err := storage.IsUserBanned(testCtx(), targetID)
+	if err != nil || !banned {
+		t.Fatalf("banimento da conta: banned=%v err=%v", banned, err)
+	}
+	if err := storage.CheckUserConnection(testCtx(), memberID, utils.HashToken(memberToken)); err != nil {
+		t.Fatalf("sessão do membro do mesmo IP: %v", err)
+	}
+	registerAndLogin(t, e) // O IP continua livre para cadastro e login.
 }
 
 // TestBanRouteForbiddenWithoutPermission garante que um usuário sem servidor
@@ -2851,6 +2981,38 @@ func TestRemoveUserRoleRouteUserNotFound(t *testing.T) {
 }
 
 // --- role_add / role_remove (websocket) ---
+
+// A permissão muda sem que a pessoa ganhe ou perca uma atribuição.
+func TestRoleUpdateAndDeleteBroadcastToMember(t *testing.T) {
+	e := newApp()
+	_, ownerToken := ownerTokenFor(t, e)
+	memberID, token := registerAndLogin(t, e)
+	role := createRoleFor(t, models.RolePermissions{ManageRoles: true})
+	assignRoleToUser(t, memberID, role.ID)
+	conn := openEventSocket(t, e, token)
+
+	body := []byte(`{"name":"Moderação","color":"#112233","permissions":{"pin_message":true}}`)
+	rec := do(t, e, http.MethodPut, "/roles/"+role.ID, body, authCookie(ownerToken))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /roles: %d %s", rec.Code, rec.Body.String())
+	}
+	var event struct {
+		Type string          `json:"type"`
+		Role json.RawMessage `json:"role"`
+	}
+	if err := json.Unmarshal(readWSMessage(t, conn), &event); err != nil {
+		t.Fatalf("falha ao decodificar role_update: %v", err)
+	}
+	if event.Type != "role_update" || !bytes.Equal(event.Role, bytes.TrimSpace(rec.Body.Bytes())) {
+		t.Errorf("esperava role_update com a role do PUT, obtive %s %s", event.Type, event.Role)
+	}
+
+	rec = do(t, e, http.MethodDelete, "/roles/"+role.ID, nil, authCookie(ownerToken))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE /roles: %d %s", rec.Code, rec.Body.String())
+	}
+	assertRoleEvent(t, conn, "role_delete", "", role.ID)
+}
 
 // TestAssignUserRoleBroadcastsRoleAdd garante que atribuir uma role a um
 // usuário via POST /users/:user_id/roles distribui o evento role_add
@@ -5098,7 +5260,7 @@ func TestRegisterHandlerBannedIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -5306,7 +5468,7 @@ func TestLoginHandlerBannedUser(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), user.ID, true); err != nil {
+	if _, err := storage.SetUserBanned(testCtx(), user.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
@@ -5326,11 +5488,15 @@ func TestLoginHandlerBannedIP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("falha ao criar usuário para banir: %v", err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
+	username, password := newRandomUsername(), newRandomPassword()
+	if _, err := services.Register(testCtx(), username, password, ip); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true, true); err != nil {
 		t.Fatalf("falha ao banir usuário: %v", err)
 	}
 
-	body, _ := json.Marshal(map[string]string{"username": newRandomUsername(), "password": newRandomPassword()})
+	body, _ := json.Marshal(map[string]string{"username": username, "password": password})
 	c := newContext(t, http.MethodPost, "/auth/login", body, ip)
 	rec := recorder(c)
 
@@ -7452,6 +7618,9 @@ func TestCreateServerHandlerSuccess(t *testing.T) {
 	if stored.Name != name {
 		t.Errorf("esperava name %q persistido, obtive %q", name, stored.Name)
 	}
+	if !stored.PublicServer {
+		t.Error("sem o campo public, o servidor deve ser público")
+	}
 	if stored.OwnerID == nil || *stored.OwnerID != owner.ID {
 		t.Errorf("esperava owner_id %s persistido, obtive %v", owner.ID, stored.OwnerID)
 	}
@@ -7549,12 +7718,15 @@ func TestCreateServerHandlerInvalidInput(t *testing.T) {
 
 	cases := []struct {
 		name string
-		body map[string]string
+		body map[string]any
 	}{
-		{"nome ausente", map[string]string{"icon_format": "PNG"}},
-		{"nome acima de 32 caracteres", map[string]string{"name": strings.Repeat("a", 33)}},
-		{"ícone com base64 inválido", map[string]string{"name": "srv_" + randHex(4), "icon_blob": "!!!nao-e-base64!!!", "icon_format": "PNG"}},
-		{"ícone não corresponde ao formato", map[string]string{"name": "srv_" + randHex(4), "icon_blob": validIcon, "icon_format": "GIF"}},
+		{"nome ausente", map[string]any{"icon_format": "PNG"}},
+		{"nome acima de 32 caracteres", map[string]any{"name": strings.Repeat("a", 33)}},
+		{"ícone com base64 inválido", map[string]any{"name": "srv_" + randHex(4), "icon_blob": "!!!nao-e-base64!!!", "icon_format": "PNG"}},
+		{"ícone não corresponde ao formato", map[string]any{"name": "srv_" + randHex(4), "icon_blob": validIcon, "icon_format": "GIF"}},
+		{"privado sem senha", map[string]any{"name": "srv", "public": false}},
+		{"privado com senha vazia", map[string]any{"name": "srv", "public": false, "password": ""}},
+		{"senha acima do limite do login", map[string]any{"name": "srv", "public": false, "password": "A!" + strings.Repeat("a", config.LoadConfig().MaxPasswordLength-1)}},
 	}
 
 	for _, tc := range cases {
@@ -9665,24 +9837,42 @@ func TestLoginServerHandlerServerNotFound(t *testing.T) {
 	assertProblem(t, rec, http.StatusNotFound, "not-found", "Recurso não encontrado", "servidor não encontrado")
 }
 
-func TestLoginServerHandlerBannedIP(t *testing.T) {
-	ip := newRandomIP()
-	bannedUser, _, err := storage.CreateUser(testCtx(), newRandomUsername(), "hash_"+randHex(8), ip)
+func TestPrivateServerLoginFromBannedIP(t *testing.T) {
+	removeAllServersTest(t)
+	t.Cleanup(func() { removeAllServersTest(t) })
+	ip, password := newRandomIP(), newRandomPassword()
+	owner, err := services.Register(testCtx(), newRandomUsername(), password, ip)
 	if err != nil {
-		t.Fatalf("falha ao criar usuário para banir: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := storage.SetUserBanned(testCtx(), bannedUser.ID, true); err != nil {
-		t.Fatalf("falha ao banir usuário: %v", err)
+	serverPassword := newRandomPassword()
+	if _, err := services.CreateServerWithIcon(testCtx(), "srv", "", "", false, &serverPassword, &owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	target, err := services.Register(testCtx(), newRandomUsername(), password, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := services.BanUser(testCtx(), owner.ID, target.ID, true, true); err != nil {
+		t.Fatal(err)
 	}
 
-	body, _ := json.Marshal(map[string]string{"server_password": "qualquer_senha"})
+	body, _ := json.Marshal(map[string]string{"server_password": serverPassword})
 	c := newContext(t, http.MethodPost, "/auth/login_server", body, ip)
-	rec := recorder(c)
-
-	if err := LoginServerHandler(testBaseURL, c); err != nil {
-		t.Fatalf("LoginServerHandler retornou erro: %v", err)
+	if err := LoginServerHandler(testBaseURL, c); err != nil || recorder(c).Code != http.StatusNoContent {
+		t.Fatalf("login_server: %v %s", err, recorder(c).Body.String())
 	}
-	assertProblem(t, rec, http.StatusForbidden, "banned", "Usuário banido", "o IP informado já foi usado por um usuário banido")
+	token := authCookieFromResponse(t, recorder(c))
+	body, _ = json.Marshal(map[string]string{"username": owner.Username, "password": password})
+	c = newContextWithAuthCookie(t, http.MethodPost, "/auth/login", body, ip, token)
+	if err := LoginHandler(testBaseURL, c); err != nil || recorder(c).Code != http.StatusOK {
+		t.Fatalf("login do dono: %v %s", err, recorder(c).Body.String())
+	}
+	body, _ = json.Marshal(map[string]string{"username": newRandomUsername(), "password": password})
+	c = newContextWithAuthCookie(t, http.MethodPost, "/auth/register", body, ip, token)
+	if err := RegisterHandler(testBaseURL, c); err != nil || recorder(c).Code != http.StatusForbidden {
+		t.Fatalf("cadastro no IP bloqueado: %v %s", err, recorder(c).Body.String())
+	}
 }
 
 func TestRegisterHandlerServerAccessRequired(t *testing.T) {

@@ -10,7 +10,6 @@ import (
 	"papo/internal/middleware"
 	"papo/internal/models"
 	"papo/internal/services"
-	"papo/internal/storage"
 	"papo/internal/utils"
 	"papo/internal/websocket"
 
@@ -538,9 +537,36 @@ func UpdateBannerHandler(baseURL string, c echo.Context) error {
 	})
 }
 
+// PreviewBanHandler implementa GET /users/:user_id/ban/preview.
+func PreviewBanHandler(baseURL string, c echo.Context) error {
+	preview, err := services.PreviewBan(c.Request().Context(), c.Param("user_id"))
+	if err != nil {
+		return banError(baseURL, c, err)
+	}
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.JSON(http.StatusOK, preview)
+}
+
+func banError(baseURL string, c echo.Context, err error) error {
+	switch {
+	case errors.Is(err, services.ErrUserNotFound):
+		return utils.SendProblem(c, baseURL, http.StatusNotFound,
+			"not-found", "Recurso não encontrado", "usuário não encontrado")
+	case errors.Is(err, services.ErrServerOwner):
+		return utils.SendProblem(c, baseURL, http.StatusConflict,
+			"conflict", "Ação proibida", "usuário dono do servidor")
+	default:
+		utils.Errorf("request_id=%s falha no banimento: %v",
+			c.Request().Header.Get(echo.HeaderXRequestID), err)
+		return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
+			"internal", "Erro interno", "falha no banimento")
+	}
+}
+
 type banUserRequest struct {
 	UserID   string `json:"user_id"`
 	BanState *bool  `json:"ban_state"`
+	BanIP    bool   `json:"ban_ip"`
 }
 
 // BanUserHandler implementa PUT /users/:user_id/ban.
@@ -560,7 +586,7 @@ func BanUserHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "user_id ausente")
 	}
 
-	var req banUserRequest
+	req := banUserRequest{BanIP: true}
 	if err := c.Bind(&req); err != nil {
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "corpo da requisição inválido")
@@ -570,52 +596,15 @@ func BanUserHandler(baseURL string, c echo.Context) error {
 			"invalid-param", "Parâmetro inválido", "campo 'ban_state' é obrigatório")
 	}
 
-	if err := services.BanUser(c.Request().Context(), userID, targetID, *req.BanState); err != nil {
-		switch {
-		case errors.Is(err, services.ErrUserNotFound):
-			return utils.SendProblem(c, baseURL, http.StatusNotFound,
-				"not-found", "Recurso não encontrado", "usuário não encontrado")
-		case errors.Is(err, services.ErrServerOwner):
-			return utils.SendProblem(c, baseURL, http.StatusConflict,
-				"conflict", "Ação proibida", "usuário dono do servidor")
-		default:
-			utils.Errorf("request_id=%s falha ao alterar o estado de banimento do usuário: %v",
-				c.Request().Header.Get(echo.HeaderXRequestID), err)
-			return utils.SendProblem(c, baseURL, http.StatusInternalServerError,
-				"internal", "Erro interno", "falha ao alterar o estado de banimento do usuário")
-		}
+	ids, err := services.BanUser(c.Request().Context(), userID, targetID, *req.BanState, req.BanIP)
+	if err != nil {
+		return banError(baseURL, c, err)
 	}
 
-	if *req.BanState {
-		// A revogação no banco invalida os tokens; encerra também os WebSockets
-		// ativos, começando pelo usuário banido para não depender da busca por IP.
-		disconnected := websocket.GetHub().DisconnectUser(targetID)
-		if disconnected > 0 {
-			utils.Infof("request_id=%s usuário banido %s: %d websocket(s) encerrado(s)",
-				c.Request().Header.Get(echo.HeaderXRequestID), targetID, disconnected)
-		}
-
-		target, err := storage.GetUserByID(c.Request().Context(), targetID)
-		if err != nil {
-			utils.Errorf("request_id=%s falha ao recuperar IP do usuário banido %s: %v",
-				c.Request().Header.Get(echo.HeaderXRequestID), targetID, err)
-		} else if target.LastIP != nil && *target.LastIP != "" {
-			userIDs, lookupErr := storage.ListUserIDsByIP(c.Request().Context(), *target.LastIP)
-			if lookupErr != nil {
-				utils.Errorf("request_id=%s falha ao buscar contas pelo IP do usuário banido %s: %v",
-					c.Request().Header.Get(echo.HeaderXRequestID), targetID, lookupErr)
-			} else {
-				for _, id := range userIDs {
-					if id == targetID {
-						continue
-					}
-					disconnected := websocket.GetHub().DisconnectUser(id)
-					if disconnected > 0 {
-						utils.Infof("request_id=%s banimento do usuário %s: %d websocket(s) encerrado(s) da conta %s",
-							c.Request().Header.Get(echo.HeaderXRequestID), targetID, disconnected, id)
-					}
-				}
-			}
+	for _, id := range ids {
+		if n := websocket.GetHub().DisconnectUser(id); n > 0 {
+			utils.Infof("request_id=%s banimento do usuário %s: %d websocket(s) encerrado(s) da conta %s",
+				c.Request().Header.Get(echo.HeaderXRequestID), targetID, n, id)
 		}
 	}
 

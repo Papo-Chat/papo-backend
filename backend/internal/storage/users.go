@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -373,40 +374,99 @@ func UpdateUserLastIP(ctx context.Context, id, ip string) error {
 	return nil
 }
 
-// ListUserIDsByIP retorna os IDs das contas cujo último IP conhecido coincide
-// com o informado. IP vazio não é um critério válido para agrupar contas.
-func ListUserIDsByIP(ctx context.Context, ip string) ([]string, error) {
-	if ip == "" {
-		return []string{}, nil
+// A mesma regra vale para a permissão de administrar o servidor e para
+// a isenção do bloqueio por IP. u é a conta que está sendo avaliada.
+const canManageServerSQL = `(
+	EXISTS (SELECT 1 FROM servers WHERE owner_id = u.id)
+	OR EXISTS (
+		SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id
+		WHERE ur.user_id = u.id AND r.permissions @> '{"manage_server": true}'
+	)
+)`
+
+// CanManageServer indica se o usuário é dono ou tem uma role com manage_server.
+func CanManageServer(ctx context.Context, userID string) (bool, error) {
+	var allowed bool
+	err := GetDB().QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM users u WHERE u.id = $1 AND `+canManageServerSQL+`)`,
+		userID,
+	).Scan(&allowed)
+	return allowed, err
+}
+
+// A prévia e o banimento consultam as mesmas contas. A transação refaz
+// a consulta porque o IP ou as permissões podem mudar até a confirmação.
+const ipBanAccountsSQL = `SELECT u.id, u.username, ` + canManageServerSQL + ` AS exempt
+	FROM users u WHERE u.last_ip = $1 AND u.id <> $2`
+
+// PreviewBan lista as outras contas afetadas e as isentas do bloqueio por IP.
+func PreviewBan(ctx context.Context, targetID string) (models.BanPreview, error) {
+	preview := models.BanPreview{Affected: []models.BanAccount{}, Exempt: []models.BanAccount{}}
+	var ip sql.NullString
+	var owner bool
+	err := GetDB().QueryRowContext(ctx,
+		`SELECT last_ip, EXISTS (SELECT 1 FROM servers WHERE owner_id = u.id)
+		 FROM users u WHERE u.id = $1`, targetID,
+	).Scan(&ip, &owner)
+	if err != nil {
+		return preview, mapStorageError(err)
 	}
-	rows, err := GetDB().QueryContext(ctx,
-		"SELECT id FROM users WHERE last_ip = $1",
-		ip,
+	if owner {
+		return preview, ErrServerOwner
+	}
+	if ip.String == "" {
+		return preview, nil
+	}
+
+	rows, err := GetDB().QueryContext(ctx, ipBanAccountsSQL+" ORDER BY u.username", ip.String, targetID)
+	if err != nil {
+		return preview, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var account models.BanAccount
+		var exempt bool
+		if err := rows.Scan(&account.ID, &account.Username, &exempt); err != nil {
+			return preview, err
+		}
+		if exempt {
+			preview.Exempt = append(preview.Exempt, account)
+		} else {
+			preview.Affected = append(preview.Affected, account)
+		}
+	}
+	return preview, rows.Err()
+}
+
+func usersBlockedByIP(ctx context.Context, tx *sql.Tx, targetID, ip string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM (`+ipBanAccountsSQL+`) AS accounts WHERE NOT exempt`,
+		ip, targetID,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("falha ao buscar usuários pelo IP: %w", err)
 	}
 	defer rows.Close()
 
-	ids := make([]string, 0)
+	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("falha ao ler usuário pelo IP: %w", err)
+			return nil, err
 		}
 		ids = append(ids, id)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("falha ao listar usuários pelo IP: %w", err)
-	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
-// HasBannedUserByIP indica se existe algum usuário banido cujo último IP de conexão é o informado.
+// HasBannedUserByIP indica se algum banimento inclui o IP informado.
 func HasBannedUserByIP(ctx context.Context, ip string) (bool, error) {
+	if ip == "" {
+		return false, nil
+	}
 	var exists bool
 	err := GetDB().QueryRowContext(ctx,
-		"SELECT EXISTS (SELECT 1 FROM users WHERE banned = TRUE AND last_ip = $1)",
+		"SELECT EXISTS (SELECT 1 FROM users WHERE banned AND ban_ip AND last_ip = $1)",
 		ip,
 	).Scan(&exists)
 	if err != nil {
@@ -416,86 +476,57 @@ func HasBannedUserByIP(ctx context.Context, ip string) (bool, error) {
 	return exists, nil
 }
 
-// Função usada internamente apenas para NÃO banir dono do servidor
-func isServerOwner(ctx context.Context, id string) (bool, error) {
-	var isOwner bool
+// ErrServerOwner indica uma tentativa de banir o dono do servidor.
+var ErrServerOwner = errors.New("usuário é dono do servidor")
 
-	err := GetDB().QueryRowContext(ctx,
-		`SELECT EXISTS (
-			SELECT 1
-			FROM servers
-			WHERE owner_id = $1
-		)`,
-		id,
-	).Scan(&isOwner)
-
+// SetUserBanned devolve as contas cujas conexões WebSocket devem ser
+// encerradas depois do commit. Desbanir não reativa sessões antigas.
+func SetUserBanned(ctx context.Context, id string, banned, banIP bool) ([]string, error) {
+	owner, err := UserOwnsAnyServer(ctx, id)
 	if err != nil {
-		return false, fmt.Errorf("falha ao ler estado de dono: %w", err)
+		return nil, err
 	}
-
-	return isOwner, nil
-}
-
-// SetUserBanned define o estado de banimento do usuário.
-// O dono do servidor NÃO É BANÍVEL, a variável isOwner serve para assegurar isso
-func SetUserBanned(ctx context.Context, id string, banned bool) (bool, error) {
-	isOwner, err := isServerOwner(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	if isOwner {
-		return true, nil
+	if owner {
+		return nil, ErrServerOwner
 	}
 
 	tx, err := GetDB().BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("falha ao iniciar atualização de banimento: %w", err)
+		return nil, fmt.Errorf("falha ao iniciar atualização de banimento: %w", err)
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx,
-		"UPDATE users SET banned = $2 WHERE id = $1",
-		id, banned,
-	)
+	var ip sql.NullString
+	err = tx.QueryRowContext(ctx,
+		"UPDATE users SET banned = $2, ban_ip = $3 WHERE id = $1 RETURNING id, last_ip",
+		id, banned, banned && banIP,
+	).Scan(&id, &ip)
 	if err != nil {
-		return false, fmt.Errorf("falha ao atualizar banimento do usuário: %w", err)
-	}
-	if n, _ := result.RowsAffected(); n == 0 {
-		return false, ErrNotFound
+		return nil, mapStorageError(err)
 	}
 
-	// Banimento invalida sessões do usuário e de outras contas que compartilham
-	// seu último IP conhecido. O IP é lido na mesma transação que grava o ban.
-	// Desbanir não reativa sessões antigas: é necessário autenticar novamente.
+	var ids []string
 	if banned {
-		var ip sql.NullString
-		if err := tx.QueryRowContext(ctx, "SELECT last_ip FROM users WHERE id = $1", id).Scan(&ip); err != nil {
-			return false, fmt.Errorf("falha ao consultar IP do usuário banido: %w", err)
+		ids = []string{id}
+		if banIP && ip.String != "" {
+			others, err := usersBlockedByIP(ctx, tx, id, ip.String)
+			if err != nil {
+				return nil, err
+			}
+			ids = append(ids, others...)
 		}
 		if _, err := tx.ExecContext(ctx,
-			"UPDATE user_connections SET replaced_at = now() WHERE user_id = $1 AND replaced_at IS NULL",
-			id,
+			"UPDATE user_connections SET replaced_at = now() WHERE user_id = ANY($1) AND replaced_at IS NULL",
+			ids,
 		); err != nil {
-			return false, fmt.Errorf("falha ao revogar sessões do usuário banido: %w", err)
-		}
-		if ip.Valid && ip.String != "" {
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE user_connections
-				 SET replaced_at = now()
-				 WHERE replaced_at IS NULL
-				   AND user_id <> $2
-				   AND user_id IN (SELECT id FROM users WHERE last_ip = $1)`,
-				ip.String, id,
-			); err != nil {
-				return false, fmt.Errorf("falha ao revogar sessões de contas do mesmo IP: %w", err)
-			}
+			return nil, fmt.Errorf("falha ao revogar sessões no banimento: %w", err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("falha ao confirmar atualização de banimento: %w", err)
+		return nil, fmt.Errorf("falha ao confirmar atualização de banimento: %w", err)
 	}
-	return false, nil
+	return ids, nil
 }
 
 // IsUserBanned retorna o estado de banimento atual do usuário.

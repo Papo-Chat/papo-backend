@@ -73,8 +73,7 @@ func CreateServer(ctx context.Context, name string, ownerID *string) (models.Ser
 
 // CreateServerWithIcon cria um novo servidor com ícone opcional. O ícone,
 // quando informado, deve ser base64 de um GIF, JPEG, PNG ou WEBP de até 2MB
-// (README). public nil significa servidor público (default do schema);
-// servidor privado (public=false) exige password não vazio. Retorna
+// (README). Servidor privado (public=false) exige senha. Retorna
 // ErrInvalidInput quando o nome está vazio ou acima de 32 caracteres, quando
 // o ícone não é um GIF, JPEG, PNG ou WEBP válido de até 2MB com dimensões de
 // até 512px ou quando o servidor é privado sem senha.
@@ -85,6 +84,11 @@ func CreateServer(ctx context.Context, name string, ownerID *string) (models.Ser
 func CreateServerWithIcon(ctx context.Context, name, icon, iconFormat string, public bool, password *string, ownerID *string) (models.Server, error) {
 	if name == "" || utf8.RuneCountInString(name) > maxServerNameLength {
 		return models.Server{}, ErrInvalidInput
+	}
+
+	passwordHash, err := serverPasswordHash(public, password)
+	if err != nil {
+		return models.Server{}, err
 	}
 
 	var iconMedia *string
@@ -123,15 +127,6 @@ func CreateServerWithIcon(ctx context.Context, name, icon, iconFormat string, pu
 		iconMedia = &sha
 	}
 
-	var passwordHash *string
-	if password != nil {
-		hash, err := serverPasswordHash(public, *password)
-		if err != nil {
-			return models.Server{}, err
-		}
-		passwordHash = hash
-	}
-
 	server, err := storage.CreateServerWithIcon(ctx, name, iconMedia, public, ownerID, passwordHash)
 	if errors.Is(err, storage.ErrUniqueViolation) {
 		return models.Server{}, ErrServerAlreadyCreated
@@ -156,25 +151,22 @@ func CreateServerWithIcon(ctx context.Context, name, icon, iconFormat string, pu
 	return server, nil
 }
 
-// serverPasswordHash resolve o password_hash a partir do estado final do
-// servidor: público não tem senha (nil), privado exige senha não vazia
-// (hash bcrypt) conforme à política de senha (tamanho mínimo, maiúscula,
-// especial). Retorna ErrInvalidInput quando o servidor privado não tem
-// senha e os erros de utils quando a senha viola a política.
-func serverPasswordHash(isPublic bool, password string) (*string, error) {
+// serverPasswordHash devolve nil para servidor público. No privado, a senha
+// é obrigatória e precisa caber no mesmo limite de LoginServer.
+func serverPasswordHash(isPublic bool, password *string) (*string, error) {
 	if isPublic {
 		return nil, nil
 	}
-	if password == "" {
+	cfg := config.LoadConfig()
+	if password == nil || *password == "" || utf8.RuneCountInString(*password) > cfg.MaxPasswordLength {
 		return nil, ErrInvalidInput
 	}
 
-	cfg := config.LoadConfig()
-	if err := utils.ValidatePassword(password, cfg.MinPasswordLength); err != nil {
+	if err := utils.ValidatePassword(*password, cfg.MinPasswordLength); err != nil {
 		return nil, err
 	}
 
-	hash, err := utils.HashPassword(password)
+	hash, err := utils.HashPassword(*password)
 	if err != nil {
 		return nil, fmt.Errorf("falha ao gerar hash da senha do servidor: %w", err)
 	}
@@ -295,7 +287,7 @@ func updateServer(ctx context.Context, actorID string, name, icon, iconFormat *s
 	if isPublic {
 		passwordHash = nil
 	} else if password != nil {
-		passwordHash, err = serverPasswordHash(false, *password)
+		passwordHash, err = serverPasswordHash(false, password)
 		if err != nil {
 			return ServerUpdateResult{}, err
 		}

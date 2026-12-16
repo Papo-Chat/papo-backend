@@ -311,7 +311,7 @@ func TestOperationCreatesAuditLog(t *testing.T) {
 	}
 
 	// user.ban
-	if err := BanUser(testCtx(), actor, target.ID, true); err != nil {
+	if _, err := BanUser(testCtx(), actor, target.ID, true, true); err != nil {
 		t.Fatalf("BanUser: %v", err)
 	}
 	logs := fetchAuditLogs(t, "action = $1 AND actor_id = $2", ActionUserBan, actor)
@@ -320,6 +320,9 @@ func TestOperationCreatesAuditLog(t *testing.T) {
 	}
 	if logs[0].TargetUserID == nil || *logs[0].TargetUserID != target.ID {
 		t.Errorf("user.ban target_user_id = %v, esperado %s", logs[0].TargetUserID, target.ID)
+	}
+	if logs[0].Metadata["ban_ip"] != true {
+		t.Errorf("user.ban metadata[ban_ip] = %v, esperado true", logs[0].Metadata["ban_ip"])
 	}
 	if logs[0].Metadata["banned"] != true {
 		t.Errorf("user.ban metadata[banned] = %v, esperado true", logs[0].Metadata["banned"])

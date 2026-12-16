@@ -288,13 +288,10 @@ func LoginServerHandler(baseURL string, c echo.Context) error {
 			fmt.Sprintf("campo 'server_password' deve ter no máximo %d caracteres", cfg.MaxPasswordLength))
 	}
 
-	switch err := services.LoginServer(c.Request().Context(), req.ServerPassword, c.RealIP()); {
+	switch err := services.LoginServer(c.Request().Context(), req.ServerPassword); {
 	case errors.Is(err, services.ErrInvalidInput):
 		return utils.SendProblem(c, baseURL, http.StatusBadRequest,
 			"invalid-param", "Parâmetro inválido", "campo ausente ou inválido")
-	case errors.Is(err, services.ErrBannedIP):
-		return utils.SendProblem(c, baseURL, http.StatusForbidden,
-			"banned", "Usuário banido", "o IP informado já foi usado por um usuário banido")
 	case errors.Is(err, services.ErrServerNotFound):
 		return utils.SendProblem(c, baseURL, http.StatusNotFound,
 			"not-found", "Recurso não encontrado", "servidor não encontrado")

@@ -85,29 +85,15 @@ func RequireServerOwnerOrManageServer() echo.MiddlewareFunc {
 					"token de autenticação ausente, inválido ou expirado")
 			}
 
-			ownsServer, err := storage.UserOwnsAnyServer(ctx, userID)
+			allowed, err := storage.CanManageServer(ctx, userID)
 			if err != nil {
-				utils.Errorf("request_id=%s falha ao verificar posse de servidor para verificação de permissão: %v",
+				utils.Errorf("request_id=%s falha ao verificar permissão de administrar o servidor: %v",
 					c.Request().Header.Get(echo.HeaderXRequestID), err)
 				return utils.SendProblem(c, cfg.BaseURL, http.StatusInternalServerError,
 					"internal", "Erro interno", "erro inesperado ao verificar permissões")
 			}
-			if ownsServer {
+			if allowed {
 				return next(c)
-			}
-
-			roles, err := storage.GetRolesByUser(ctx, userID)
-			if err != nil {
-				utils.Errorf("request_id=%s falha ao recuperar as roles do usuário para verificação de permissão: %v",
-					c.Request().Header.Get(echo.HeaderXRequestID), err)
-				return utils.SendProblem(c, cfg.BaseURL, http.StatusInternalServerError,
-					"internal", "Erro interno", "erro inesperado ao verificar permissões")
-			}
-
-			for _, role := range roles {
-				if role.Permissions.ManageServer {
-					return next(c)
-				}
 			}
 
 			return utils.SendProblem(c, cfg.BaseURL, http.StatusForbidden,

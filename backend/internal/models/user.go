@@ -59,3 +59,15 @@ type UserList struct {
 	Users   []UserSummary `json:"users"`
 	HasMore bool          `json:"has_more"`
 }
+
+// BanAccount identifica uma conta na prévia sem expor o IP.
+type BanAccount struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+}
+
+// BanPreview inclui só as outras contas com o mesmo último IP do alvo.
+type BanPreview struct {
+	Affected []BanAccount `json:"affected"`
+	Exempt   []BanAccount `json:"exempt"`
+}

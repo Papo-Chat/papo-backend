@@ -32,6 +32,8 @@ const (
 	EventTypeReadState           EventType = "read_state"
 	EventTypeRoleAdd             EventType = "role_add"
 	EventTypeRoleRemove          EventType = "role_remove"
+	EventTypeRoleUpdate          EventType = "role_update"
+	EventTypeRoleDelete          EventType = "role_delete"
 	EventTypeDMUpdate            EventType = "dm_update"
 	EventTypeUserSettingsUpdate  EventType = "user_settings_update"
 	EventTypeEmojiCreated        EventType = "emoji_created"
@@ -344,6 +346,18 @@ type RoleAddOutbound struct {
 type RoleRemoveOutbound struct {
 	Type   EventType `json:"type"`
 	UserID string    `json:"user_id"`
+	RoleID string    `json:"role_id"`
+}
+
+// RoleUpdateOutbound leva a mesma role devolvida por PUT /roles/:role_id.
+type RoleUpdateOutbound struct {
+	Type EventType   `json:"type"`
+	Role models.Role `json:"role"`
+}
+
+// RoleDeleteOutbound informa a exclusão da role e de todas as suas atribuições.
+type RoleDeleteOutbound struct {
+	Type   EventType `json:"type"`
 	RoleID string    `json:"role_id"`
 }
 
