@@ -771,6 +771,9 @@ func downloadEmbedImage(ctx context.Context, cfg *config.Config, rawImageURL str
 // EN-US: Provider-scoped clients can restrict media redirects without changing image processing or storage.
 // PT-BR: Clientes restritos ao provedor podem limitar redirects sem alterar processamento ou armazenamento.
 func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawImageURL string, client *http.Client) (*models.EmbedMedia, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// THUMBNAIL_ENABLED=false: nenhuma imagem de embed (o embed segue apenas
 	// com title/description — best-effort).
 	if !cfg.ThumbnailEnabled {
@@ -784,7 +787,7 @@ func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawIm
 		return nil, errors.New("origem da imagem não permitida pelo robots.txt")
 	}
 	if !acquireOutboundSlot() {
-		return nil, errors.New("semáforo outbound cheio")
+		return nil, errOutboundBusy
 	}
 	defer releaseOutboundSlot()
 

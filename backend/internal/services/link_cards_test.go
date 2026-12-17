@@ -2,6 +2,7 @@
 package services
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -82,7 +83,61 @@ func TestSocialGalleryPreservesQuotesAndLegacyPreview(t *testing.T) {
 	}
 }
 
-func TestSocialGalleryRefreshKeepsLastCompletePostUntilRemoval(t *testing.T) {
+func TestSocialGalleryTimeoutPreservesQuotedThumbnailAndAvatarRevision(t *testing.T) {
+	t.Setenv("ROBOTS_ENABLED", "false")
+	ctx, cfg := testCtx(), config.LoadConfig()
+	original, _ := url.Parse("https://x.com/demo/status/10999003")
+	var timeout bool
+	redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.fxtwitter.com" {
+			return redditResponse(r, 200, `{"code":200,"status":{"text":"example",
+                "author":{"name":"Author","avatar_url":"https://pbs.twimg.com/avatar"},
+                "quote":{"author":{"name":"Quoted"},"text":"quoted","media":{"photos":[{"url":"https://pbs.twimg.com/photo"}]}}}}`), nil
+		}
+		if timeout {
+			return nil, context.DeadlineExceeded
+		}
+		return redditResponse(r, 200, string(pngAvatarBytes(32, 16))), nil
+	})
+	resolve := func() models.Embed {
+		fresh, err := fetchTwitterEmbed(ctx, cfg, original, "10999003")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := storage.UpsertLinkEmbed(ctx, fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stored
+	}
+	first := resolve()
+	timeout = true
+	kept := resolve()
+	if !kept.Retained || !kept.Details.MediaFromQuote || !kept.FetchedAt.Equal(*first.FetchedAt) ||
+		kept.Thumbnail == nil || kept.Author.Media == nil || kept.Pictures[0].ID != first.Pictures[0].ID {
+		t.Fatal("timeout invalidated the quoted photo, author or revision")
+	}
+}
+
+func TestRedditGalleryOnlyRetainedForTransientDocumentFailures(t *testing.T) {
+	t.Setenv("ROBOTS_ENABLED", "false")
+	original, _ := url.Parse(redditTestPost)
+	var status int
+	client := redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "embed.reddit.com" {
+			return redditResponse(r, status, ""), nil
+		}
+		return redditResponse(r, 200, `{"provider_name":"reddit","title":"Original title"}`), nil
+	})
+	for _, status = range []int{200, 503} {
+		metadata, err := loadRedditMetadata(testCtx(), client, original)
+		if err != nil || metadata.incompleteMedia != (status == 503) {
+			t.Fatalf("incorrect gallery fallback for status %d: %v", status, err)
+		}
+	}
+}
+
+func TestSocialGalleryRetainsMediaOnlyOnTransientDownloadFailure(t *testing.T) {
 	t.Setenv("ROBOTS_ENABLED", "false")
 	ctx, cfg := testCtx(), config.LoadConfig()
 	original, _ := url.Parse("https://x.com/demo/status/10999002")
@@ -116,7 +171,7 @@ func TestSocialGalleryRefreshKeepsLastCompletePostUntilRemoval(t *testing.T) {
 	var first models.Embed
 	for stage = 0; stage <= 4; stage++ {
 		fresh, err := fetchTwitterEmbed(ctx, cfg, original, "10999002")
-		if err != nil || fresh.IncompleteMedia != (stage >= 1 && stage <= 3) {
+		if err != nil || fresh.IncompleteMedia != (stage >= 1 && stage <= 2) {
 			t.Fatalf("refresh %d completeness: %v", stage, err)
 		}
 		stored, err := storage.UpsertLinkEmbed(ctx, fresh)
@@ -126,8 +181,8 @@ func TestSocialGalleryRefreshKeepsLastCompletePostUntilRemoval(t *testing.T) {
 		if stored.Retained != fresh.IncompleteMedia {
 			t.Fatal("incorrect refresh notification")
 		}
-		if stage == 4 {
-			if len(stored.Pictures) != 0 || stored.Thumbnail != nil || *stored.Description != "removed" {
+		if stage >= 3 {
+			if len(stored.Pictures) != 0 || stored.Thumbnail != nil || *stored.Description == "example" {
 				t.Fatal("confirmed removal ignored")
 			}
 			continue
@@ -135,7 +190,7 @@ func TestSocialGalleryRefreshKeepsLastCompletePostUntilRemoval(t *testing.T) {
 		if stage == 0 {
 			first = stored
 		}
-		if len(stored.Pictures) != 2 || stored.Thumbnail == nil || *stored.Thumbnail.MediaSHA != first.Pictures[0].MediaSHA ||
+		if !stored.FetchedAt.Equal(*first.FetchedAt) || len(stored.Pictures) != 2 || stored.Thumbnail == nil || *stored.Thumbnail.MediaSHA != first.Pictures[0].MediaSHA ||
 			stored.Pictures[0].ID != first.Pictures[0].ID || stored.Pictures[1].ID != first.Pictures[1].ID {
 			t.Fatalf("refresh %d lost cached media", stage)
 		}
@@ -214,16 +269,16 @@ func TestRedditGalleryUsesPageThumbnailWhenInlinePhotosFail(t *testing.T) {
 	}
 }
 
-func TestRedditGalleryRequiresACompleteBodyForRemoval(t *testing.T) {
-	reddit, _ := url.Parse(redditTestPost)
-	target, _ := redditPostTarget(reddit)
-	page := redditHTML("")
-	before, _, _ := strings.Cut(page, `<div id="t3_`)
-	for _, body := range []string{before, strings.TrimSuffix(page, "</div>"), page} {
-		meta, err := parseRedditDocument([]byte(body), target)
-		if err != nil || meta.incompleteMedia != (body != page) {
-			t.Fatalf("misidentified incomplete body: %v", err)
-		}
+func TestRedditGalleryRemovedImageIsNotTransient(t *testing.T) {
+	t.Setenv("ROBOTS_ENABLED", "false")
+	client := redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
+		return redditResponse(r, http.StatusNotFound, ""), nil
+	})
+	var card models.Embed
+	photos := []cardPhoto{{url: "https://i.redd.it/removed"}}
+	addCardPhotos(testCtx(), config.LoadConfig(), client, &card, photos, "")
+	if card.IncompleteMedia || len(card.Pictures) != 0 {
+		t.Fatal("removed photo treated as a temporary failure")
 	}
 }
 

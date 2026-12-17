@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
+	"slices"
 	"time"
 
 	"papo/internal/models"
@@ -327,23 +329,13 @@ func GetEmbedByCacheKey(ctx context.Context, cacheKey string) (models.Embed, err
 		cacheKey,
 	)
 
-	return readEmbed(ctx, row)
+	return readEmbed(ctx, GetDB(), row)
 }
 
-// UpsertLinkEmbed insere o link embed ou atualiza o registro existente para a
-// mesma cache_key (cache expirado → refetch). fetched_at é atualizado para
-// NOW(). Retorna o registro gravado.
-//
-// Gallery and legacy fields are replaced under the same row lock as the metadata.
-func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) {
-	args := embedInsertArgs(e)
-
-	tx, err := GetDB().BeginTx(ctx, nil)
-	if err != nil {
-		return models.Embed{}, fmt.Errorf("falha ao iniciar o upsert de link embed: %w", err)
-	}
-	defer tx.Rollback()
-
+// When a download fails, lock the conflicting row without overwriting it.
+// A concurrent first fetch may have populated the gallery while we waited.
+func writeLinkRow(ctx context.Context, tx *sql.Tx, e models.Embed, insertOnly bool) (string, error) {
+	args := append(embedInsertArgs(e), insertOnly)
 	row := tx.QueryRowContext(ctx,
 		`INSERT INTO embeds `+embedInsertColumns+`
 		 VALUES `+embedInsertValues("COALESCE($26, NOW())")+`
@@ -374,37 +366,63 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 		    footer_icon = EXCLUDED.footer_icon,
 		    details = EXCLUDED.details,
 		    fetched_at = NOW()
+		 WHERE NOT $28
 		 RETURNING id`, args...,
 	)
 	var id string
-	if err := row.Scan(&id); err != nil {
+	err := row.Scan(&id)
+	return id, err
+}
+
+// UpsertLinkEmbed serializes metadata, fields and pictures under the parent lock.
+// A retained preview keeps its revision: clients address the thumbnail and avatar by fetched_at.
+func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) {
+	tx, err := GetDB().BeginTx(ctx, nil)
+	if err != nil {
+		return models.Embed{}, fmt.Errorf("falha ao iniciar o upsert de link embed: %w", err)
+	}
+	defer tx.Rollback()
+
+	partial := e.IncompleteMedia || e.IncompleteAvatar
+	id, err := writeLinkRow(ctx, tx, e, partial)
+	var pictures []models.EmbedPicture
+	if partial && err == sql.ErrNoRows {
+		cached, readErr := readEmbed(ctx, tx, tx.QueryRowContext(ctx,
+			"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.cache_key = $1", e.CacheKey))
+		if readErr != nil {
+			return models.Embed{}, readErr
+		}
+		if e.IncompleteMedia {
+			pictures = cached.Pictures
+			if cached.Thumbnail != nil {
+				e.Thumbnail = cached.Thumbnail
+			}
+		}
+		if e.IncompleteAvatar && cached.Author != nil && cached.Author.Media != nil {
+			author := models.EmbedAuthor{}
+			if e.Author != nil {
+				author = *e.Author
+			}
+			author.Media = cached.Author.Media
+			e.Author = &author
+		}
+		// Compare persisted values, ignoring joined media attributes and generated IDs.
+		e.FetchedAt = cached.FetchedAt
+		if (len(pictures) != 0 || samePictures(cached.Pictures, e.Pictures)) &&
+			reflect.DeepEqual(embedInsertArgs(e), embedInsertArgs(cached)) && slices.Equal(e.Fields, cached.Fields) {
+			cached.Retained = true
+			return cached, nil
+		}
+		id, err = writeLinkRow(ctx, tx, e, false)
+	}
+	if err != nil {
 		return models.Embed{}, mapStorageError(err)
 	}
-	if e.IncompleteMedia && e.CacheKey != nil {
-		// Read after acquiring the parent lock. A concurrent complete refresh
-		// may have committed pictures while the upsert was waiting.
-		var hasPictures bool
-		if err := tx.QueryRowContext(ctx,
-			"SELECT EXISTS (SELECT 1 FROM embed_pictures WHERE embed_id = $1)", id).Scan(&hasPictures); err != nil {
+	if len(pictures) == 0 {
+		pictures, err = replaceEmbedPictures(ctx, tx, id, e.Pictures)
+		if err != nil {
 			return models.Embed{}, err
 		}
-		if hasPictures {
-			if err := tx.Rollback(); err != nil {
-				return models.Embed{}, err
-			}
-			// Use the normal cache window after this attempt. There is no
-			// content change to broadcast to every message sharing the link.
-			if _, err := GetDB().ExecContext(ctx, "UPDATE embeds SET fetched_at = NOW() WHERE id = $1", id); err != nil {
-				return models.Embed{}, err
-			}
-			cached, err := GetEmbedByCacheKey(ctx, *e.CacheKey)
-			cached.Retained = true
-			return cached, err
-		}
-	}
-	pictures, err := replaceEmbedPictures(ctx, tx, id, e.Pictures)
-	if err != nil {
-		return models.Embed{}, err
 	}
 
 	// Fields do link embed (ex.: tweet citado de um quote do X): substituídas
@@ -484,7 +502,7 @@ func GetEmbedByID(ctx context.Context, id string) (models.Embed, error) {
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $1",
 		id,
 	)
-	return readEmbed(ctx, row)
+	return readEmbed(ctx, GetDB(), row)
 }
 
 // A cached URL can be shared across channels. Use the same visibility rule
@@ -501,10 +519,10 @@ func GetReadableEmbed(ctx context.Context, id, userID string) (models.Embed, err
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $2 AND "+readableEmbed,
 		userID, id,
 	)
-	return readEmbed(ctx, row)
+	return readEmbed(ctx, GetDB(), row)
 }
 
-func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
+func readEmbed(ctx context.Context, db embedQuery, row rowScanner) (models.Embed, error) {
 	r, err := scanEmbedRow(row)
 	if err != nil {
 		return models.Embed{}, mapStorageError(err)
@@ -512,13 +530,13 @@ func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 
 	embed := embedFromRow(r)
 	if r.HasPictures {
-		pictures, err := listEmbedPictures(ctx, GetDB(), []string{embed.ID})
+		pictures, err := listEmbedPictures(ctx, db, []string{embed.ID})
 		if err != nil {
 			return models.Embed{}, err
 		}
 		embed.Pictures = pictures[embed.ID]
 	}
-	fields, err := ListEmbedFieldsByEmbedIDs(ctx, []string{embed.ID})
+	fields, err := listEmbedFields(ctx, db, []string{embed.ID})
 	if err != nil {
 		return models.Embed{}, err
 	}
@@ -530,12 +548,16 @@ func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 // ListEmbedFieldsByEmbedIDs busca as fields de vários embeds em uma única
 // query, ordenadas por (embed_id, position).
 func ListEmbedFieldsByEmbedIDs(ctx context.Context, embedIDs []string) (map[string][]models.EmbedField, error) {
+	return listEmbedFields(ctx, GetDB(), embedIDs)
+}
+
+func listEmbedFields(ctx context.Context, db embedQuery, embedIDs []string) (map[string][]models.EmbedField, error) {
 	fieldsByEmbed := make(map[string][]models.EmbedField, len(embedIDs))
 	if len(embedIDs) == 0 {
 		return fieldsByEmbed, nil
 	}
 
-	rows, err := GetDB().QueryContext(ctx,
+	rows, err := db.QueryContext(ctx,
 		`SELECT embed_id, position, name, value, inline
 		 FROM embed_fields
 		 WHERE embed_id = ANY($1)

@@ -49,11 +49,18 @@ func TestCardGalleryReplacesOnlyOnSuccessfulRefresh(t *testing.T) {
 		t.Fatalf("unchanged picture invalidated: %v", err)
 	}
 	input.IncompleteMedia = true
+	kept, err := UpsertLinkEmbed(ctx, input)
+	if err != nil || !kept.Retained || !kept.FetchedAt.Equal(*repeated.FetchedAt) {
+		t.Fatalf("unchanged refresh invalidated the media revision: %v", err)
+	}
 	input.Details.AuthorHandle = "partial"
+	title := "edited"
+	input.Title = &title
+	input.Fields = []models.EmbedField{{Value: "edited quote"}}
 	for _, subset := range [][]models.EmbedPicture{input.Pictures[:1], nil} {
 		input.Pictures = subset
 		kept, err := UpsertLinkEmbed(ctx, input)
-		if err != nil || kept.Details.AuthorHandle != "demo" || len(kept.Pictures) != 2 || kept.Pictures[1].ID != first.Pictures[0].ID {
+		if err != nil || kept.Retained != (subset == nil) || *kept.Title != title || kept.Fields[0].Value != "edited quote" || kept.Details.AuthorHandle != "partial" || len(kept.Pictures) != 2 || kept.Pictures[1].ID != first.Pictures[0].ID {
 			t.Fatalf("incomplete response replaced the gallery: %v", err)
 		}
 	}
@@ -68,7 +75,7 @@ func TestCardGalleryReplacesOnlyOnSuccessfulRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := list[message.ID][0]
-	if got.Details.AuthorHandle != "demo" || got.Pictures[1].ID != first.Pictures[0].ID || got.Pictures[0].MimeType != "image/png" {
+	if got.Details.AuthorHandle != "partial" || got.Pictures[1].ID != first.Pictures[0].ID || got.Pictures[0].MimeType != "image/png" {
 		t.Fatal("failed refresh leaked into timeline")
 	}
 	input.Pictures = nil

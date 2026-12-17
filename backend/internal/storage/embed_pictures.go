@@ -49,6 +49,12 @@ func GetReadableEmbedPicture(ctx context.Context, userID, embedID, pictureID str
 	return picture, nil
 }
 
+func samePictures(a, b []models.EmbedPicture) bool {
+	return slices.EqualFunc(a, b, func(x, y models.EmbedPicture) bool {
+		return x.MediaSHA == y.MediaSHA && x.AltText == y.AltText
+	})
+}
+
 // The parent upsert serializes refreshes. Keep identities by content, even
 // after reordering, and leave unchanged galleries untouched.
 func replaceEmbedPictures(ctx context.Context, tx *sql.Tx, id string, input []models.EmbedPicture) ([]models.EmbedPicture, error) {
@@ -61,9 +67,7 @@ func replaceEmbedPictures(ctx context.Context, tx *sql.Tx, id string, input []mo
 		return nil, err
 	}
 	old := current[id]
-	if slices.EqualFunc(old, input, func(a, b models.EmbedPicture) bool {
-		return a.MediaSHA == b.MediaSHA && a.AltText == b.AltText
-	}) {
+	if samePictures(old, input) {
 		return old, nil
 	}
 
@@ -94,11 +98,11 @@ func replaceEmbedPictures(ctx context.Context, tx *sql.Tx, id string, input []mo
 	return pictures, nil
 }
 
-type pictureQuery interface {
+type embedQuery interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
-func listEmbedPictures(ctx context.Context, db pictureQuery, ids []string) (map[string][]models.EmbedPicture, error) {
+func listEmbedPictures(ctx context.Context, db embedQuery, ids []string) (map[string][]models.EmbedPicture, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}

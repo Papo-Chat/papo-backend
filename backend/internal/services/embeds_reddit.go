@@ -78,7 +78,9 @@ func loadRedditMetadata(ctx context.Context, client *http.Client, original *url.
 	if err := ctx.Err(); err != nil {
 		return redditMetadata{}, err
 	}
-	return loadRedditOEmbedMetadata(ctx, client, target)
+	metadata, err := loadRedditOEmbedMetadata(ctx, client, target)
+	metadata.incompleteMedia = transientDownloadFailure(fetchErr)
+	return metadata, err
 }
 
 func loadRedditOEmbedMetadata(ctx context.Context, client *http.Client, target redditTarget) (redditMetadata, error) {
@@ -113,7 +115,7 @@ func fetchRedditPostEmbed(ctx context.Context, cfg *config.Config, original *url
 	}
 	cacheKey, provider := original.String(), "Reddit"
 	embed := models.Embed{
-		IncompleteMedia: metadata.method == embedFetchOEmbed || metadata.incompleteMedia,
+		IncompleteMedia: metadata.incompleteMedia,
 		Details: &models.EmbedDetails{
 			Truncated: utf8.RuneCountInString(metadata.description) > embedDescriptionMax,
 		},
@@ -146,7 +148,7 @@ func fetchRedditResource(ctx context.Context, client *http.Client, target *url.U
 		return nil, nil, utils.ErrSSRFBlocked
 	}
 	if !acquireOutboundSlot() {
-		return nil, nil, errors.New("semáforo outbound cheio")
+		return nil, nil, errOutboundBusy
 	}
 	defer releaseOutboundSlot()
 	return utils.SafeFetch(ctx, scopedProviderClient(client, allowed), limit, target.String())

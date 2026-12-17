@@ -15,8 +15,9 @@ import "time"
 // → tabela media); os bytes são servidos por GET /embeds/:embed_id (imagem) e
 // GET /embeds/:embed_id/video (relay de vídeo). Campos ausentes são omitidos.
 type Embed struct {
-	// IncompleteMedia forbids replacing a cached preview after a partial fetch.
-	IncompleteMedia bool `json:"-"`
+	// Preserve only the media whose download failed transiently.
+	IncompleteAvatar bool `json:"-"`
+	IncompleteMedia  bool `json:"-"`
 	// Retained indicates a refresh that returned the unchanged cached preview.
 	Retained bool           `json:"-"`
 	Details  *EmbedDetails  `json:"details,omitempty"`

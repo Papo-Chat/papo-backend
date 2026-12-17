@@ -3,6 +3,8 @@ package services
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -58,6 +60,25 @@ type cardPhoto struct {
 	url, alt string
 }
 
+var errOutboundBusy = errors.New("semáforo outbound cheio")
+
+// Missing or disallowed images are not retryable. Keep the last good media
+// only when a download was interrupted or the server may recover.
+func transientDownloadFailure(err error) bool {
+	var status *utils.HTTPStatusError
+	if errors.As(err, &status) {
+		return status.Status == http.StatusRequestTimeout || status.Status == http.StatusTooManyRequests || status.Status >= 500
+	}
+	var dns *net.DNSError
+	if errors.Is(err, utils.ErrSSRFBlocked) || errors.As(err, &dns) && dns.IsNotFound {
+		return false
+	}
+	var network *net.OpError
+	var timeout net.Error
+	return errors.Is(err, errOutboundBusy) || errors.Is(err, context.Canceled) ||
+		errors.As(err, &network) || errors.As(err, &dns) || errors.As(err, &timeout) && timeout.Timeout()
+}
+
 func addCardPhotos(ctx context.Context, cfg *config.Config, client *http.Client, embed *models.Embed, photos []cardPhoto, fallback string) {
 	if len(photos) > 0 {
 		downloadCardPhotos(ctx, cfg, client, embed, photos)
@@ -70,13 +91,12 @@ func addCardPhotos(ctx context.Context, cfg *config.Config, client *http.Client,
 			return
 		}
 	}
-	if len(fallback) > embedURLMax || ctx.Err() != nil {
-		embed.IncompleteMedia = true
+	if len(fallback) > embedURLMax {
 		return
 	}
 	media, err := downloadEmbedImageWithClient(ctx, cfg, fallback, client)
 	if err != nil {
-		embed.IncompleteMedia = true
+		embed.IncompleteMedia = embed.IncompleteMedia || transientDownloadFailure(err)
 		return
 	}
 	embed.Thumbnail = media
@@ -86,14 +106,13 @@ func downloadCardPhotos(ctx context.Context, cfg *config.Config, client *http.Cl
 	// A pair of workers shares the crawl deadline and existing outbound
 	// semaphore. Only the caller mutates the embed, in provider order.
 	results := make([]*models.EmbedMedia, len(photos))
+	failures := make([]error, len(photos))
 	var workers sync.WaitGroup
 	const parallel = 2
 	for start := 0; start < min(parallel, len(photos)); start++ {
 		workers.Go(func() {
-			for i := start; i < len(photos) && ctx.Err() == nil; i += parallel {
-				if media, err := downloadEmbedImageWithClient(ctx, cfg, photos[i].url, client); err == nil {
-					results[i] = media
-				}
+			for i := start; i < len(photos); i += parallel {
+				results[i], failures[i] = downloadEmbedImageWithClient(ctx, cfg, photos[i].url, client)
 			}
 		})
 	}
@@ -101,7 +120,7 @@ func downloadCardPhotos(ctx context.Context, cfg *config.Config, client *http.Cl
 	seen := make(map[string]bool, len(photos))
 	for i, media := range results {
 		if media == nil {
-			embed.IncompleteMedia = true
+			embed.IncompleteMedia = embed.IncompleteMedia || transientDownloadFailure(failures[i])
 			continue
 		}
 		if seen[*media.MediaSHA] {

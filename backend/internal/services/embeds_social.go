@@ -110,7 +110,6 @@ func fetchTwitterEmbed(ctx context.Context, cfg *config.Config, original *url.UR
 	var photos []cardPhoto
 	for _, photo := range source.Media.Photos {
 		if !providerImage(photo.URL, cdn) {
-			embed.IncompleteMedia = true
 			continue
 		}
 		photos = addPhoto(photos, photo.URL, string(photo.Alt))
@@ -127,18 +126,17 @@ func fetchTwitterEmbed(ctx context.Context, cfg *config.Config, original *url.UR
 		// Link cards and video posters are still ordinary preview thumbnails.
 		addCardPhotos(mediaCtx, cfg, outboundHTTPClient(), &embed, nil, fxTwitterImageURL(source))
 	}
-	// An omitted media list does not explicitly clear an existing gallery.
-	if source.Media.Photos == nil && embed.Video == nil && embed.Thumbnail == nil {
-		embed.IncompleteMedia = true
-	}
-	if avatar := string(status.Author.Avatar); providerImage(avatar, cdn) && mediaCtx.Err() == nil {
-		if media, err := downloadEmbedImageWithClient(mediaCtx, cfg, avatar, mediaClient); err == nil {
+	if avatar := string(status.Author.Avatar); providerImage(avatar, cdn) {
+		media, err := downloadEmbedImageWithClient(mediaCtx, cfg, avatar, mediaClient)
+		if err != nil {
+			embed.IncompleteAvatar = transientDownloadFailure(err)
+		} else {
 			if embed.Author == nil {
 				embed.Author = &models.EmbedAuthor{}
 			}
 			embed.Author.Media = media
 		}
 	}
-	d.MediaFromQuote = source != status && (embed.Thumbnail != nil || embed.Video != nil)
+	d.MediaFromQuote = source != status && (embed.Thumbnail != nil || embed.Video != nil || embed.IncompleteMedia)
 	return embed, nil
 }
