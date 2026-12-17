@@ -470,7 +470,27 @@ func GetEmbedByID(ctx context.Context, id string) (models.Embed, error) {
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $1",
 		id,
 	)
+	return readEmbed(ctx, row)
+}
 
+// A cached URL can be shared across channels. Use the same visibility rule
+// as search, including direct conversations and blocks. $1 is the user, $2 the embed.
+const readableEmbed = `EXISTS (
+	SELECT 1 FROM message_embeds me
+	JOIN messages m ON m.id = me.message_id
+	JOIN channels c ON c.id = m.channel_id
+	WHERE me.embed_id = $2 AND ` + readableChannel + `)`
+
+// GetReadableEmbed returns ErrNotFound unless at least one reference is readable.
+func GetReadableEmbed(ctx context.Context, id, userID string) (models.Embed, error) {
+	row := GetDB().QueryRowContext(ctx,
+		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $2 AND "+readableEmbed,
+		userID, id,
+	)
+	return readEmbed(ctx, row)
+}
+
+func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 	r, err := scanEmbedRow(row)
 	if err != nil {
 		return models.Embed{}, mapStorageError(err)
@@ -531,27 +551,6 @@ func ListEmbedFieldsByEmbedIDs(ctx context.Context, embedIDs []string) (map[stri
 	}
 
 	return fieldsByEmbed, nil
-}
-
-// ListChannelsByEmbedID returns each channel linking the cached embed once.
-// The same URL can appear in private conversations and public channels.
-func ListChannelsByEmbedID(ctx context.Context, embedID string) ([]models.Channel, error) {
-	rows, err := GetDB().QueryContext(ctx, "SELECT "+channelColumns+` FROM channels WHERE id IN (
- SELECT m.channel_id FROM message_embeds me
- JOIN messages m ON m.id = me.message_id WHERE me.embed_id = $1)`, embedID)
-	if err != nil {
-		return nil, mapStorageError(err)
-	}
-	defer rows.Close()
-	var channels []models.Channel
-	for rows.Next() {
-		channel, err := scanChannel(rows)
-		if err != nil {
-			return nil, mapStorageError(err)
-		}
-		channels = append(channels, channel)
-	}
-	return channels, rows.Err()
 }
 
 // ListMessageRefsByEmbedID retorna as mensagens atualmente vinculadas ao embed

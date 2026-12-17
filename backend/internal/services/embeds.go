@@ -1153,32 +1153,12 @@ func GetEmbed(ctx context.Context, embedID, userID string) (models.Embed, error)
 		return models.Embed{}, ErrEmbedNotFound
 	}
 
-	embed, err := storage.GetEmbedByID(ctx, embedID)
+	embed, err := storage.GetReadableEmbed(ctx, embedID, userID)
 	if errors.Is(err, storage.ErrNotFound) {
 		return models.Embed{}, ErrEmbedNotFound
 	}
 	if err != nil {
 		return models.Embed{}, err
-	}
-
-	channels, err := storage.ListChannelsByEmbedID(ctx, embedID)
-	if err != nil {
-		return models.Embed{}, err
-	}
-	allowed := false
-	for _, channel := range channels {
-		allowed, err = userHasChannelPermission(ctx, channel, userID, true, func(p models.ChannelPermission) bool {
-			return p.ReadChannel
-		})
-		if err != nil {
-			return models.Embed{}, err
-		}
-		if allowed {
-			break
-		}
-	}
-	if !allowed {
-		return models.Embed{}, ErrEmbedNotFound
 	}
 
 	// O caminho do blob em disco é derivado do sha_hash (content-addressable).

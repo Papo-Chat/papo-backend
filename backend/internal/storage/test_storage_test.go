@@ -4016,28 +4016,55 @@ func TestListEmbedsByMessageIDs(t *testing.T) {
 	}
 }
 
-func TestListChannelsByEmbedID(t *testing.T) {
-	author := newTestUser(t)
-	_ = newTestServer(t, nil)
-	channel := newTestChannel(t)
-	message, err := CreateMessage(testCtx(), channel.ID, author.ID, "msg", "", nil)
+func TestGetReadableEmbedUsesAnyReadableReference(t *testing.T) {
+	ctx := testCtx()
+	owner, author, reader := newTestUser(t), newTestUser(t), newTestUser(t)
+	newTestServer(t, &owner.ID)
+	embed := newTestLinkEmbed(t, "https://channel.example.com/shared")
+	link := func(channel string) {
+		t.Helper()
+		message, err := CreateMessage(ctx, channel, author.ID, "msg", "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := AddMessageEmbeds(ctx, message.ID, []string{embed.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(user string, allowed bool) {
+		t.Helper()
+		got, err := GetReadableEmbed(ctx, embed.ID, user)
+		if allowed && (err != nil || got.ID != embed.ID) {
+			t.Fatalf("readable reference missing: %v", err)
+		}
+		if !allowed && !errors.Is(err, ErrNotFound) {
+			t.Fatalf("expected hidden embed, got %v", err)
+		}
+	}
+	check(owner.ID, false)
+	dm, _, err := CreateOrShowDirectConversation(ctx, author.ID, reader.ID)
 	if err != nil {
-		t.Fatalf("falha ao criar mensagem de apoio: %v", err)
+		t.Fatal(err)
 	}
-	p1 := newTestLinkEmbed(t, "https://channel.example.com/1")
-	if err := AddMessageEmbeds(testCtx(), message.ID, []string{p1.ID}); err != nil {
-		t.Fatalf("AddMessageEmbeds retornou erro: %v", err)
+	link(dm)
+	check(owner.ID, false)
+	check(reader.ID, true)
+	if err := CreateUserBlock(ctx, author.ID, reader.ID); err != nil {
+		t.Fatal(err)
 	}
-
-	channels, err := ListChannelsByEmbedID(testCtx(), p1.ID)
-	if err != nil || len(channels) != 1 || channels[0].ID != channel.ID {
-		t.Fatalf("expected linked channel, got %v, err=%v", channels, err)
+	check(reader.ID, false)
+	channel, role := newTestChannel(t), newTestRole(t)
+	link(channel.ID)
+	check(reader.ID, true)
+	if _, err := UpdateChannelPermissions(ctx, channel.ID, role.ID, models.ChannelPermission{ReadChannel: true}); err != nil {
+		t.Fatal(err)
 	}
-
-	unlinked := newTestLinkEmbed(t, "https://channel.example.com/2")
-	if channels, err := ListChannelsByEmbedID(testCtx(), unlinked.ID); err != nil || len(channels) != 0 {
-		t.Fatalf("expected no linked channels, got %v, err=%v", channels, err)
+	check(reader.ID, false)
+	check(owner.ID, true)
+	if _, err := AssignUserRole(ctx, reader.ID, role.ID); err != nil {
+		t.Fatal(err)
 	}
+	check(reader.ID, true)
 }
 
 // --- user_channel_state ---
