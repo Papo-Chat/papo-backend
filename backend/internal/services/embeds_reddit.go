@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"papo/internal/config"
 	"papo/internal/models"
@@ -20,6 +21,7 @@ import (
 var errRedditDocument = errors.New("Reddit: documento sem publicação identificável")
 
 type redditMetadata struct {
+	photos                                                          []cardPhoto
 	title, description, author, community, canonical, image, method string
 	video                                                           *models.EmbedMedia
 	translated                                                      bool
@@ -110,6 +112,11 @@ func fetchRedditPostEmbed(ctx context.Context, cfg *config.Config, original *url
 	}
 	cacheKey, provider := original.String(), "Reddit"
 	embed := models.Embed{
+		Kind: models.CardCommunity,
+		Details: &models.EmbedDetails{
+			Community: metadata.community,
+			Truncated: utf8.RuneCountInString(metadata.description) > embedDescriptionMax,
+		},
 		SourceType: embedSourceLink, FetchMethod: metadata.method,
 		CacheKey: &cacheKey, URL: &metadata.canonical, Provider: &provider,
 		Title:       nullableText(truncateRune(metadata.title, embedTitleMax)),
@@ -123,46 +130,26 @@ func fetchRedditPostEmbed(ctx context.Context, cfg *config.Config, original *url
 		name, authorURL := "u/"+metadata.author, "https://www.reddit.com/user/"+url.PathEscape(metadata.author)+"/"
 		embed.Author = &models.EmbedAuthor{Name: &name, URL: &authorURL}
 	}
-	if metadata.image != "" {
-		client := scopedRedditClient(outboundHTTPClient(), func(u *url.URL) bool { return redditImageURL(u.String()) != "" })
-		if media, err := downloadEmbedImageWithClient(ctx, cfg, metadata.image, client); err == nil {
-			embed.Thumbnail = media
-		} else {
-			// EN-US: A failed thumbnail must not discard valid post metadata or silently hide its cause.
-			// PT-BR: Uma miniatura falha não descarta metadados válidos nem oculta silenciosamente sua causa.
-			utils.Errorf("Reddit: miniatura indisponível: %v", err)
-		}
+	photos := metadata.photos
+	if metadata.video != nil {
+		photos = nil
 	}
+	mediaCtx, cancel := pictureContext(ctx)
+	defer cancel()
+	client := scopedProviderClient(outboundHTTPClient(), func(u *url.URL) bool { return redditImageURL(u.String()) != "" })
+	addCardPhotos(mediaCtx, cfg, client, &embed, photos, metadata.image)
 	return storage.UpsertLinkEmbed(ctx, embed)
 }
 
 func fetchRedditResource(ctx context.Context, client *http.Client, target *url.URL, limit int64, allowed func(*url.URL) bool) ([]byte, *url.URL, error) {
-	if !redditHTTPS(target) || !allowed(target) {
+	if !providerHTTPS(target) || !allowed(target) {
 		return nil, nil, utils.ErrSSRFBlocked
 	}
 	if !acquireOutboundSlot() {
 		return nil, nil, errors.New("semáforo outbound cheio")
 	}
 	defer releaseOutboundSlot()
-	return utils.SafeFetch(ctx, scopedRedditClient(client, allowed), limit, target.String())
-}
-
-// EN-US: Scope each operation before its first request and every redirect, retaining the safe transport.
-// PT-BR: Restringe cada operação antes da primeira requisição e de cada redirect, mantendo o transporte seguro.
-func scopedRedditClient(client *http.Client, allowed func(*url.URL) bool) *http.Client {
-	scoped := *client
-	scoped.Jar = nil
-	originalCheck := client.CheckRedirect
-	scoped.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || !redditHTTPS(req.URL) || !allowed(req.URL) {
-			return utils.ErrSSRFBlocked
-		}
-		if originalCheck != nil {
-			return originalCheck(req, via)
-		}
-		return nil
-	}
-	return &scoped
+	return utils.SafeFetch(ctx, scopedProviderClient(client, allowed), limit, target.String())
 }
 
 func resolveRedditShare(ctx context.Context, client *http.Client, original *url.URL) (*url.URL, error) {
@@ -175,7 +162,7 @@ func resolveRedditShare(ctx context.Context, client *http.Client, original *url.
 		return nil, err
 	}
 	req.Header.Set("User-Agent", utils.SafeClientUserAgent)
-	response, err := scopedRedditClient(client, isRedditPostURL).Do(req)
+	response, err := scopedProviderClient(client, isRedditPostURL).Do(req)
 	if err != nil {
 		return nil, err
 	}

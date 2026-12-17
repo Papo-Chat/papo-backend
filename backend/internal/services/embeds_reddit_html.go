@@ -96,7 +96,7 @@ func parseRedditDocument(body []byte, target redditTarget) (redditMetadata, erro
 				}
 				if metadata.author == "" {
 					u, err := url.Parse(attrs["href"])
-					if err == nil && redditHTTPS(u) && u.Hostname() == "www.reddit.com" {
+					if err == nil && providerHTTPS(u) && u.Hostname() == "www.reddit.com" {
 						parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 						if len(parts) == 2 && parts[0] == "user" && redditToken(parts[1], 128) {
 							metadata.author = parts[1]
@@ -122,8 +122,14 @@ func parseRedditDocument(body []byte, target redditTarget) (redditMetadata, erro
 					}
 				}
 			case "img":
-				if postMedia && metadata.image == "" && target.comment == "" {
-					metadata.image = redditImageURL(attrs["src"])
+				if (postMedia || bodyDivs > 0) && target.comment == "" {
+					raw := redditImageURL(attrs["src"])
+					if metadata.image == "" {
+						metadata.image = raw
+					}
+					if u, err := url.Parse(raw); bodyDivs > 0 && err == nil && (u.Hostname() == "i.redd.it" || u.Hostname() == "preview.redd.it" || u.Hostname() == "cf.preview.redd.it") {
+						metadata.photos = addPhoto(metadata.photos, raw, attrs["alt"])
+					}
 				}
 			}
 			if bodyDivs > 0 && (token.Data == "br" || token.Data == "li") {

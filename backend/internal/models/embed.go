@@ -15,6 +15,10 @@ import "time"
 // → tabela media); os bytes são servidos por GET /embeds/:embed_id (imagem) e
 // GET /embeds/:embed_id/video (relay de vídeo). Campos ausentes são omitidos.
 type Embed struct {
+	Kind     string         `json:"kind,omitempty"`
+	Details  *EmbedDetails  `json:"details,omitempty"`
+	Pictures []EmbedPicture `json:"pictures,omitempty"`
+
 	ID          string  `json:"id"`
 	SourceType  string  `json:"source_type"`
 	FetchMethod string  `json:"fetch_method"`

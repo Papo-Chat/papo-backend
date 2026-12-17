@@ -4016,7 +4016,7 @@ func TestListEmbedsByMessageIDs(t *testing.T) {
 	}
 }
 
-func TestGetChannelIDByEmbedID(t *testing.T) {
+func TestListChannelsByEmbedID(t *testing.T) {
 	author := newTestUser(t)
 	_ = newTestServer(t, nil)
 	channel := newTestChannel(t)
@@ -4029,17 +4029,14 @@ func TestGetChannelIDByEmbedID(t *testing.T) {
 		t.Fatalf("AddMessageEmbeds retornou erro: %v", err)
 	}
 
-	channelID, err := GetChannelIDByEmbedID(testCtx(), p1.ID)
-	if err != nil {
-		t.Fatalf("GetChannelIDByEmbedID retornou erro: %v", err)
-	}
-	if channelID != channel.ID {
-		t.Errorf("esperava channel %s, obtive %s", channel.ID, channelID)
+	channels, err := ListChannelsByEmbedID(testCtx(), p1.ID)
+	if err != nil || len(channels) != 1 || channels[0].ID != channel.ID {
+		t.Fatalf("expected linked channel, got %v, err=%v", channels, err)
 	}
 
 	unlinked := newTestLinkEmbed(t, "https://channel.example.com/2")
-	if _, err := GetChannelIDByEmbedID(testCtx(), unlinked.ID); !errors.Is(err, ErrNotFound) {
-		t.Errorf("embed sem vínculo deveria retornar ErrNotFound, obtive %v", err)
+	if channels, err := ListChannelsByEmbedID(testCtx(), unlinked.ID); err != nil || len(channels) != 0 {
+		t.Fatalf("expected no linked channels, got %v, err=%v", channels, err)
 	}
 }
 

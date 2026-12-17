@@ -246,7 +246,7 @@ func TestRedditRedirectBoundariesAndOriginalPolicy(t *testing.T) {
 	sentinel := errors.New("original policy")
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return sentinel }
 	u.Host = "embed.reddit.com"
-	if _, err := scopedRedditClient(client, func(*url.URL) bool { return true }).Get(u.String()); !errors.Is(err, sentinel) {
+	if _, err := scopedProviderClient(client, func(*url.URL) bool { return true }).Get(u.String()); !errors.Is(err, sentinel) {
 		t.Fatalf("caller redirect policy lost: %v", err)
 	}
 }

@@ -33,12 +33,13 @@ var oembedProviders = map[string]string{
 // oembedResult é o subconjunto da resposta oEmbed usado (§9.2). O campo
 // html NUNCA é lido/gravado (descartado por construção).
 type oembedResult struct {
-	Title        string `json:"title"`
-	ProviderName string `json:"provider_name"`
-	AuthorName   string `json:"author_name"`
-	AuthorURL    string `json:"author_url"`
-	ThumbnailURL string `json:"thumbnail_url"`
-	Type         string `json:"type"`
+	Duration     providerNumber `json:"duration"`
+	Title        string         `json:"title"`
+	ProviderName string         `json:"provider_name"`
+	AuthorName   string         `json:"author_name"`
+	AuthorURL    string         `json:"author_url"`
+	ThumbnailURL string         `json:"thumbnail_url"`
+	Type         string         `json:"type"`
 }
 
 // normalizeHost lowercasa o host e remove os prefixos www./m. (para match de
