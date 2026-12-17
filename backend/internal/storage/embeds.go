@@ -40,7 +40,8 @@ func embedColumns(alias string) string {
 		alias + ".footer_icon, fm.mime_type, fm.size_bytes, " +
 		alias + ".cache_key, " +
 		alias + ".created_at, " +
-		alias + ".fetched_at, " + alias + ".kind, " + alias + ".details"
+		alias + ".fetched_at, " + alias + ".details, " +
+		"EXISTS (SELECT 1 FROM embed_pictures ep WHERE ep.embed_id = " + alias + ".id)"
 }
 
 // embedMediaJoins faz o join com a tabela media (LEFT: embed sem mídia é
@@ -95,11 +96,11 @@ type embedRow struct {
 	FooterMimeType  *string
 	FooterSizeBytes *int64
 
-	CacheKey  *string
-	CreatedAt time.Time
-	FetchedAt sql.NullTime
-	Kind      string
-	Details   cardDetails
+	CacheKey    *string
+	CreatedAt   time.Time
+	FetchedAt   sql.NullTime
+	Details     cardDetails
+	HasPictures bool
 }
 
 // scanEmbedRowTargets retorna os alvos de Scan na mesma ordem de
@@ -142,7 +143,8 @@ func scanEmbedRowTargets(r *embedRow) []any {
 		&r.CacheKey,
 		&r.CreatedAt,
 		&r.FetchedAt,
-		&r.Kind, &r.Details,
+		&r.Details,
+		&r.HasPictures,
 	}
 }
 
@@ -173,7 +175,6 @@ func embedMedia(hash *string, mimeType *string, sizeBytes *int64, width *int, he
 func embedFromRow(r embedRow) models.Embed {
 	embed := models.Embed{
 		ID:          r.ID,
-		Kind:        r.Kind,
 		Details:     r.Details.value,
 		SourceType:  r.SourceType,
 		FetchMethod: r.FetchMethod,
@@ -246,7 +247,7 @@ const embedInsertColumns = `(source_type, fetch_method, cache_key, url, provider
     thumbnail_media, thumbnail_width, thumbnail_height,
     image_media, image_width, image_height,
     video_url, video_type, video_width, video_height,
-    embed_url, footer_text, footer_icon, fetched_at, kind, details)`
+    embed_url, footer_text, footer_icon, fetched_at, details)`
 
 // embedInsertValues monta a lista de valores do INSERT. O valor $26 é
 // fetched_at: $26 para embed customizado (NULL — não foi obtido por fetch) e
@@ -258,7 +259,7 @@ func embedInsertValues(fetchedAtValue string) string {
      $13, $14, $15,
      $16, $17, $18,
      $19, $20, $21, $22,
-     $23, $24, $25, ` + fetchedAtValue + `, $27, $28)`
+     $23, $24, $25, ` + fetchedAtValue + `, $27)`
 }
 
 // embedInsertArgs ordena os argumentos do INSERT na mesma ordem de
@@ -285,17 +286,13 @@ func embedInsertArgs(e models.Embed) []any {
 		videoURL, videoType, videoWidth, videoHeight = e.Video.URL, e.Video.MimeType, e.Video.Width, e.Video.Height
 	}
 
-	kind := e.Kind
-	if kind == "" {
-		kind = models.CardGeneric
-	}
 	return []any{
 		e.SourceType, e.FetchMethod, e.CacheKey, e.URL, e.Provider, e.SiteName,
 		e.Title, e.Description, e.Color, authorName, authorURL, authorHash,
 		mediaHashArg(e.Thumbnail), mediaWidthArg(e.Thumbnail), mediaHeightArg(e.Thumbnail),
 		mediaHashArg(e.Image), mediaWidthArg(e.Image), mediaHeightArg(e.Image),
 		videoURL, videoType, videoWidth, videoHeight,
-		e.EmbedURL, footerText, footerIcon, fetchedAt, kind, cardDetails{e.Details},
+		e.EmbedURL, footerText, footerIcon, fetchedAt, cardDetails{e.Details},
 	}
 }
 
@@ -330,11 +327,7 @@ func GetEmbedByCacheKey(ctx context.Context, cacheKey string) (models.Embed, err
 		cacheKey,
 	)
 
-	r, err := scanEmbedRow(row)
-	if err != nil {
-		return models.Embed{}, mapStorageError(err)
-	}
-	return loadEmbedParts(ctx, embedFromRow(r))
+	return readEmbed(ctx, row)
 }
 
 // UpsertLinkEmbed insere o link embed ou atualiza o registro existente para a
@@ -379,7 +372,6 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 		    embed_url = EXCLUDED.embed_url,
 		    footer_text = EXCLUDED.footer_text,
 		    footer_icon = EXCLUDED.footer_icon,
-		    kind = EXCLUDED.kind,
 		    details = EXCLUDED.details,
 		    fetched_at = NOW()
 		 RETURNING id`, args...,
@@ -387,6 +379,28 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 	var id string
 	if err := row.Scan(&id); err != nil {
 		return models.Embed{}, mapStorageError(err)
+	}
+	if e.IncompleteMedia && e.CacheKey != nil {
+		// Read after acquiring the parent lock. A concurrent complete refresh
+		// may have committed pictures while the upsert was waiting.
+		var hasPictures bool
+		if err := tx.QueryRowContext(ctx,
+			"SELECT EXISTS (SELECT 1 FROM embed_pictures WHERE embed_id = $1)", id).Scan(&hasPictures); err != nil {
+			return models.Embed{}, err
+		}
+		if hasPictures {
+			if err := tx.Rollback(); err != nil {
+				return models.Embed{}, err
+			}
+			// Use the normal cache window after this attempt. There is no
+			// content change to broadcast to every message sharing the link.
+			if _, err := GetDB().ExecContext(ctx, "UPDATE embeds SET fetched_at = NOW() WHERE id = $1", id); err != nil {
+				return models.Embed{}, err
+			}
+			cached, err := GetEmbedByCacheKey(ctx, *e.CacheKey)
+			cached.Retained = true
+			return cached, err
+		}
 	}
 	pictures, err := replaceEmbedPictures(ctx, tx, id, e.Pictures)
 	if err != nil {
@@ -496,12 +510,9 @@ func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 		return models.Embed{}, mapStorageError(err)
 	}
 
-	return loadEmbedParts(ctx, embedFromRow(r))
-}
-
-func loadEmbedParts(ctx context.Context, embed models.Embed) (models.Embed, error) {
-	if hasGallery(embed.Kind) {
-		pictures, err := listEmbedPictures(ctx, []string{embed.ID})
+	embed := embedFromRow(r)
+	if r.HasPictures {
+		pictures, err := listEmbedPictures(ctx, GetDB(), []string{embed.ID})
 		if err != nil {
 			return models.Embed{}, err
 		}
@@ -717,7 +728,7 @@ func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[strin
 		}
 		embed := embedFromRow(r)
 		embedIDs = append(embedIDs, embed.ID)
-		if hasGallery(embed.Kind) {
+		if r.HasPictures {
 			galleries = append(galleries, embed.ID)
 		}
 		embedsByMessage[messageID] = append(embedsByMessage[messageID], embed)
@@ -730,7 +741,7 @@ func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	pictures, err := listEmbedPictures(ctx, galleries)
+	pictures, err := listEmbedPictures(ctx, GetDB(), galleries)
 	if err != nil {
 		return nil, err
 	}

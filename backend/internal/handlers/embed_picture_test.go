@@ -21,7 +21,6 @@ func TestGalleryPictureRequiresReadableParent(t *testing.T) {
 	input := models.Embed{
 		SourceType:  "link",
 		FetchMethod: "opengraph",
-		Kind:        models.CardPost,
 		CacheKey:    &key,
 		URL:         &key,
 		Pictures:    []models.EmbedPicture{{MediaSHA: newTestMediaHash(t, data)}},
@@ -55,6 +54,7 @@ func TestGalleryPictureRequiresReadableParent(t *testing.T) {
 		t.Fatalf("reader of second channel got %d", got.Code)
 	}
 
+	input.Pictures = nil
 	refreshed, err := storage.UpsertLinkEmbed(t.Context(), input)
 	if err != nil || refreshed.ID != card.ID {
 		t.Fatalf("refresh failed: %v", err)

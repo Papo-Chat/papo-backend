@@ -124,6 +124,9 @@ func parseRedditDocument(body []byte, target redditTarget) (redditMetadata, erro
 			case "img":
 				if (postMedia || bodyDivs > 0) && target.comment == "" {
 					raw := redditImageURL(attrs["src"])
+					if bodyDivs > 0 && raw == "" {
+						metadata.incompleteMedia = true
+					}
 					if metadata.image == "" {
 						metadata.image = raw
 					}
@@ -167,6 +170,10 @@ func parseRedditDocument(body []byte, target redditTarget) (redditMetadata, erro
 	}
 	if title.Len() != 0 {
 		metadata.title = strings.Join(strings.Fields(title.String()), " ")
+	}
+	// A missing or unterminated post body cannot confirm removal of its images.
+	if !bodySeen || bodyDivs != 0 {
+		metadata.incompleteMedia = true
 	}
 	if bodySeen {
 		lines := strings.Split(description.String(), "\n")

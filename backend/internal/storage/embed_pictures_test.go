@@ -19,7 +19,7 @@ func TestCardGalleryReplacesOnlyOnSuccessfulRefresh(t *testing.T) {
 	hash := newTestMedia(t, []byte("gallery-only"))
 	key := "https://example.org/gallery"
 	input := models.Embed{
-		Kind: models.CardPost, SourceType: "link", FetchMethod: "opengraph", CacheKey: &key,
+		SourceType: "link", FetchMethod: "opengraph", CacheKey: &key,
 		Details:  &models.EmbedDetails{AuthorHandle: "demo"},
 		Pictures: []models.EmbedPicture{{MediaSHA: hash, AltText: "one"}},
 	}
@@ -33,7 +33,32 @@ func TestCardGalleryReplacesOnlyOnSuccessfulRefresh(t *testing.T) {
 	if held, err := MediaIsReferenced(ctx, hash); err != nil || !held {
 		t.Fatal("gallery blob unprotected")
 	}
-	input.Pictures[0].MediaSHA = "missing"
+	other := newTestMedia(t, []byte("other"))
+	input.Pictures = append(input.Pictures, models.EmbedPicture{MediaSHA: other})
+	second, err := UpsertLinkEmbed(ctx, input)
+	if err != nil || second.Pictures[0].ID != first.Pictures[0].ID {
+		t.Fatalf("unstable id: %v", err)
+	}
+	input.Pictures[0], input.Pictures[1] = input.Pictures[1], input.Pictures[0]
+	reordered, err := UpsertLinkEmbed(ctx, input)
+	if err != nil || reordered.Pictures[1].ID != first.Pictures[0].ID {
+		t.Fatalf("reorder lost identity: %v", err)
+	}
+	repeated, err := UpsertLinkEmbed(ctx, input)
+	if err != nil || repeated.Pictures[0].ID != reordered.Pictures[0].ID {
+		t.Fatalf("unchanged picture invalidated: %v", err)
+	}
+	input.IncompleteMedia = true
+	input.Details.AuthorHandle = "partial"
+	for _, subset := range [][]models.EmbedPicture{input.Pictures[:1], nil} {
+		input.Pictures = subset
+		kept, err := UpsertLinkEmbed(ctx, input)
+		if err != nil || kept.Details.AuthorHandle != "demo" || len(kept.Pictures) != 2 || kept.Pictures[1].ID != first.Pictures[0].ID {
+			t.Fatalf("incomplete response replaced the gallery: %v", err)
+		}
+	}
+	input.IncompleteMedia = false
+	input.Pictures = []models.EmbedPicture{{MediaSHA: "missing"}}
 	input.Details.AuthorHandle = "changed"
 	if _, err := UpsertLinkEmbed(ctx, input); err == nil {
 		t.Fatal("missing blob accepted")
@@ -43,7 +68,7 @@ func TestCardGalleryReplacesOnlyOnSuccessfulRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := list[message.ID][0]
-	if got.Details.AuthorHandle != "demo" || got.Pictures[0].ID != first.Pictures[0].ID || got.Pictures[0].MimeType != "image/png" {
+	if got.Details.AuthorHandle != "demo" || got.Pictures[1].ID != first.Pictures[0].ID || got.Pictures[0].MimeType != "image/png" {
 		t.Fatal("failed refresh leaked into timeline")
 	}
 	input.Pictures = nil

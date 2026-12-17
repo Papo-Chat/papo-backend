@@ -1,11 +1,9 @@
 -- +goose Up
 -- Existing previews stay usable until their ordinary cache refresh.
 ALTER TABLE embeds
-    ADD COLUMN kind TEXT NOT NULL DEFAULT 'generic',
     ADD COLUMN details JSONB;
 
--- Picture IDs are per fetch. A stale viewer must not silently show a replacement
--- image after an edit or a cache refresh.
+-- IDs follow the same image across refreshes, never a position in the gallery.
 CREATE TABLE embed_pictures (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     embed_id UUID NOT NULL REFERENCES embeds(id) ON DELETE CASCADE,
@@ -20,4 +18,4 @@ CREATE INDEX embed_pictures_media_idx ON embed_pictures(media_sha_hash);
 
 -- +goose Down
 DROP TABLE embed_pictures;
-ALTER TABLE embeds DROP COLUMN details, DROP COLUMN kind;
+ALTER TABLE embeds DROP COLUMN details;

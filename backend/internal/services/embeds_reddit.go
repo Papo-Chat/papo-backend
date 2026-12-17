@@ -24,6 +24,7 @@ type redditMetadata struct {
 	photos                                                          []cardPhoto
 	title, description, author, community, canonical, image, method string
 	video                                                           *models.EmbedMedia
+	incompleteMedia                                                 bool
 	translated                                                      bool
 }
 
@@ -112,9 +113,8 @@ func fetchRedditPostEmbed(ctx context.Context, cfg *config.Config, original *url
 	}
 	cacheKey, provider := original.String(), "Reddit"
 	embed := models.Embed{
-		Kind: models.CardCommunity,
+		IncompleteMedia: metadata.method == embedFetchOEmbed || metadata.incompleteMedia,
 		Details: &models.EmbedDetails{
-			Community: metadata.community,
 			Truncated: utf8.RuneCountInString(metadata.description) > embedDescriptionMax,
 		},
 		SourceType: embedSourceLink, FetchMethod: metadata.method,

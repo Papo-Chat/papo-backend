@@ -1,5 +1,4 @@
-// X and Bluesky use the same FxEmbed v2 status envelope. Keep the original
-// title/fields for older clients and preserve the structure for new readers.
+// X status metadata and media from the existing FxEmbed request.
 package services
 
 import (
@@ -8,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,17 +16,16 @@ import (
 	"papo/internal/utils"
 )
 
-var blueskyPath = regexp.MustCompile(`^/profile/([a-zA-Z0-9][a-zA-Z0-9.:-]{0,252})/post/([a-zA-Z0-9_-]{1,64})/?$`)
+// Optional display metadata must not break the existing status response.
+type providerText string
 
-func blueskyEndpoint(u *url.URL) string {
-	if u.Hostname() != "bsky.app" || u.User != nil || u.Port() != "" {
-		return ""
+func (s *providerText) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		value = ""
 	}
-	parts := blueskyPath.FindStringSubmatch(u.EscapedPath())
-	if parts == nil {
-		return ""
-	}
-	return "https://api.fxbsky.app/2/status/" + parts[1] + "/" + parts[2]
+	*s = providerText(value)
+	return nil
 }
 
 func postTime(status *fxTwitterStatus) *time.Time {
@@ -37,7 +34,7 @@ func postTime(status *fxTwitterStatus) *time.Time {
 		return &t
 	}
 	for _, format := range []string{time.RFC3339, time.RubyDate} {
-		if t, err := time.Parse(format, status.CreatedAt); err == nil {
+		if t, err := time.Parse(format, string(status.CreatedAt)); err == nil {
 			return &t
 		}
 	}
@@ -46,7 +43,6 @@ func postTime(status *fxTwitterStatus) *time.Time {
 
 func postDetails(status *fxTwitterStatus) *models.EmbedDetails {
 	d := &models.EmbedDetails{
-		AuthorName:   truncateRune(strings.TrimSpace(status.Author.Name), embedAuthorNameMax),
 		AuthorHandle: truncateRune(strings.TrimSpace(status.Author.ScreenName), embedAuthorNameMax),
 		PublishedAt:  postTime(status),
 		Truncated:    utf8.RuneCountInString(strings.TrimSpace(status.Text)) > embedDescriptionMax,
@@ -64,15 +60,12 @@ func postDetails(status *fxTwitterStatus) *models.EmbedDetails {
 	return d
 }
 
-func fetchSocialEmbed(ctx context.Context, cfg *config.Config, original *url.URL, endpoint, provider string) (models.Embed, error) {
-	api, err := url.Parse(endpoint)
-	if err != nil {
-		return models.Embed{}, err
-	}
+func fetchTwitterEmbed(ctx context.Context, cfg *config.Config, original *url.URL, statusID string) (models.Embed, error) {
+	endpoint := "https://api.fxtwitter.com/2/status/" + statusID
 	if !acquireOutboundSlot() {
 		return models.Embed{}, errors.New("semáforo outbound cheio")
 	}
-	client := scopedProviderClient(outboundHTTPClient(), func(u *url.URL) bool { return u.Host == api.Host })
+	client := scopedProviderClient(outboundHTTPClient(), func(u *url.URL) bool { return u.Host == "api.fxtwitter.com" })
 	body, _, err := utils.SafeFetch(ctx, client, 2<<20, endpoint)
 	releaseOutboundSlot()
 	if err != nil {
@@ -86,10 +79,9 @@ func fetchSocialEmbed(ctx context.Context, cfg *config.Config, original *url.URL
 	if payload.Code != http.StatusOK || status == nil || status.Type == "tombstone" {
 		return models.Embed{}, errors.New("FxEmbed: status indisponível")
 	}
-	key := original.String()
+	key, provider := original.String(), "X"
 	d := postDetails(status)
 	embed := models.Embed{
-		Kind:        models.CardPost,
 		Details:     d,
 		SourceType:  embedSourceLink,
 		FetchMethod: embedFetchOpenGraph,
@@ -100,9 +92,12 @@ func fetchSocialEmbed(ctx context.Context, cfg *config.Config, original *url.URL
 		Description: nullableText(truncateRune(strings.TrimSpace(status.Text), embedDescriptionMax)),
 		Fields:      fxTwitterQuoteFields(status.Quote),
 	}
+	if name := nullableText(truncateRune(strings.TrimSpace(status.Author.Name), embedAuthorNameMax)); name != nil {
+		embed.Author = &models.EmbedAuthor{Name: name}
+	}
 	source := fxTwitterMediaSource(status)
 
-	if videoURL := fxTwitterVideoURL(source); videoURL != "" && provider == "X" {
+	if videoURL := fxTwitterVideoURL(source); videoURL != "" {
 		video := source.Media.Videos[0]
 		mime := "video/mp4"
 		embed.Video = &models.EmbedMedia{URL: &videoURL, MimeType: &mime, Width: video.Width.dimension(), Height: video.Height.dimension()}
@@ -110,30 +105,38 @@ func fetchSocialEmbed(ctx context.Context, cfg *config.Config, original *url.URL
 	}
 	mediaCtx, cancel := pictureContext(ctx)
 	defer cancel()
-	cdn := "pbs.twimg.com"
-	if provider == "Bluesky" {
-		cdn = "cdn.bsky.app"
-	}
+	const cdn = "pbs.twimg.com"
 	mediaClient := scopedProviderClient(outboundHTTPClient(), func(u *url.URL) bool { return u.Hostname() == cdn })
 	var photos []cardPhoto
 	for _, photo := range source.Media.Photos {
 		if !providerImage(photo.URL, cdn) {
+			embed.IncompleteMedia = true
 			continue
 		}
-		photos = addPhoto(photos, photo.URL, photo.Alt)
-		if len(photos) == models.MaxEmbedPictures {
+		photos = addPhoto(photos, photo.URL, string(photo.Alt))
+		if embed.Video != nil || len(photos) == models.MaxEmbedPictures {
 			break
 		}
 	}
-	if len(source.Media.Photos) > 0 {
+	if embed.Video != nil && len(photos) > 0 {
+		// Mixed posts use one poster. Neither client draws an album behind a player.
+		addCardPhotos(mediaCtx, cfg, mediaClient, &embed, nil, photos[0].url)
+	} else if len(source.Media.Photos) > 0 {
 		addCardPhotos(mediaCtx, cfg, mediaClient, &embed, photos, "")
 	} else {
 		// Link cards and video posters are still ordinary preview thumbnails.
 		addCardPhotos(mediaCtx, cfg, outboundHTTPClient(), &embed, nil, fxTwitterImageURL(source))
 	}
-	if avatar := status.Author.Avatar; providerImage(avatar, cdn) && mediaCtx.Err() == nil {
+	// An omitted media list does not explicitly clear an existing gallery.
+	if source.Media.Photos == nil && embed.Video == nil && embed.Thumbnail == nil {
+		embed.IncompleteMedia = true
+	}
+	if avatar := string(status.Author.Avatar); providerImage(avatar, cdn) && mediaCtx.Err() == nil {
 		if media, err := downloadEmbedImageWithClient(mediaCtx, cfg, avatar, mediaClient); err == nil {
-			embed.Author = &models.EmbedAuthor{Media: media}
+			if embed.Author == nil {
+				embed.Author = &models.EmbedAuthor{}
+			}
+			embed.Author.Media = media
 		}
 	}
 	d.MediaFromQuote = source != status && (embed.Thumbnail != nil || embed.Video != nil)

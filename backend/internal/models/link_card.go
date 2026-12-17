@@ -1,43 +1,20 @@
-// Optional server-resolved card data. Legacy titles, thumbnails, and fields
-// remain independently usable by clients that do not understand card kinds.
+// Optional source metadata for link previews. Layout belongs to the client.
 package models
 
 import "time"
 
-const (
-	CardGeneric      = "generic"
-	CardPost         = "post"
-	CardCommunity    = "community_post"
-	CardRepository   = "repository"
-	CardIssue        = "issue"
-	CardPullRequest  = "pull_request"
-	CardTrack        = "track"
-	CardVideo        = "video"
-	CardArticle      = "article"
-	MaxEmbedPictures = 8
-)
+const MaxEmbedPictures = 8
 
-// EmbedDetails contains only selected metadata, never raw provider responses.
-// Pointers distinguish zero counts from unavailable data.
+// EmbedDetails holds provider data that has no equivalent in Embed.
 type EmbedDetails struct {
-	AuthorName      string      `json:"author_name,omitempty"`
+	ContentType     string      `json:"content_type,omitempty"`
 	AuthorHandle    string      `json:"author_handle,omitempty"`
 	PublishedAt     *time.Time  `json:"published_at,omitempty"`
 	Truncated       bool        `json:"truncated,omitempty"`
 	Quote           *EmbedQuote `json:"quote,omitempty"`
 	MediaFromQuote  bool        `json:"media_from_quote,omitempty"`
-	Community       string      `json:"community,omitempty"`
 	DurationSeconds int         `json:"duration_seconds,omitempty"`
-	ReadingMinutes  int         `json:"reading_minutes,omitempty"`
-	Repository      string      `json:"repository,omitempty"`
-	Language        string      `json:"language,omitempty"`
-	Stars           *int        `json:"stars,omitempty"`
-	License         string      `json:"license,omitempty"`
-	UpdatedAt       *time.Time  `json:"updated_at,omitempty"`
-	Number          int         `json:"number,omitempty"`
-	State           string      `json:"state,omitempty"`
-	Comments        *int        `json:"comments,omitempty"`
-	Labels          []string    `json:"labels,omitempty"`
+	WordCount       int         `json:"word_count,omitempty"`
 }
 
 // EmbedQuote is deliberately non-recursive.

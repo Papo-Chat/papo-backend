@@ -4605,14 +4605,6 @@ components:
         id:
           type: string
           format: uuid
-        kind:
-          type: string
-          description: >
-            Classificação do servidor. Valores atuais são generic, post,
-            community_post, repository, issue, pull_request, video, track e
-            article. Trate valores desconhecidos ou ausentes como generic.
-            Embeds anteriores à migração permanecem generic até a renovação
-            normal do cache. O campo fetch_method continua independente.
         details:
           $ref: '#/components/schemas/EmbedDetails'
         pictures:
@@ -4805,7 +4797,7 @@ components:
         O texto principal permanece em description (até 4192 caracteres).
         Use author.name para artista ou canal e thumbnail para a capa.
       properties:
-        author_name: {type: string, maxLength: 256}
+        content_type: {type: string, maxLength: 64}
         author_handle: {type: string, maxLength: 256}
         published_at: {type: string, format: date-time}
         truncated:
@@ -4814,24 +4806,8 @@ components:
         quote:
           $ref: '#/components/schemas/EmbedQuote'
         media_from_quote: {type: boolean}
-        community: {type: string}
         duration_seconds: {type: integer, minimum: 1, maximum: 86400}
-        reading_minutes:
-          type: integer
-          minimum: 1
-          description: Estimativa de 200 palavras por minuto com base no wordCount do artigo.
-        repository: {type: string, description: Proprietário e nome no formato owner/repo}
-        language: {type: string}
-        stars: {type: integer, minimum: 0}
-        license: {type: string}
-        updated_at: {type: string, format: date-time}
-        number: {type: integer, minimum: 1}
-        state: {type: string, enum: [open, draft, closed, merged]}
-        comments: {type: integer, minimum: 0}
-        labels:
-          type: array
-          maxItems: 16
-          items: {type: string, maxLength: 64}
+        word_count: {type: integer, minimum: 1, maximum: 1000000}
 
     EmbedQuote:
       type: object

@@ -9,6 +9,7 @@ import (
 
 	"papo/internal/middleware"
 	"papo/internal/services"
+	"papo/internal/storage"
 	"papo/internal/utils"
 
 	"github.com/google/uuid"
@@ -30,33 +31,27 @@ func GetEmbedPictureHandler(baseURL string, c echo.Context) error {
 	if uuid.Validate(id) != nil || uuid.Validate(pictureID) != nil {
 		return missing()
 	}
-	embed, err := services.GetEmbed(c.Request().Context(), id, userID)
-	if errors.Is(err, services.ErrEmbedNotFound) || errors.Is(err, services.ErrChannelNotFound) {
+	picture, err := storage.GetReadableEmbedPicture(c.Request().Context(), userID, id, pictureID)
+	if errors.Is(err, storage.ErrNotFound) {
 		return missing()
 	}
 	if err != nil {
 		return failure()
 	}
-	for _, picture := range embed.Pictures {
-		if picture.ID != pictureID {
-			continue
-		}
-		switch picture.MimeType {
-		case "image/jpeg", "image/png", "image/webp", "image/gif":
-		default:
-			return missing()
-		}
-		file, err := os.Open(services.MediaBlobPath(picture.MediaSHA))
-		if errors.Is(err, os.ErrNotExist) {
-			return missing()
-		}
-		if err != nil {
-			return failure()
-		}
-		defer file.Close()
-		c.Response().Header().Set("Cache-Control", "private, no-store")
-		c.Response().Header().Set("X-Content-Type-Options", "nosniff")
-		return c.Stream(http.StatusOK, picture.MimeType, file)
+	switch picture.MimeType {
+	case "image/jpeg", "image/png", "image/webp", "image/gif":
+	default:
+		return missing()
 	}
-	return missing()
+	file, err := os.Open(services.MediaBlobPath(picture.MediaSHA))
+	if errors.Is(err, os.ErrNotExist) {
+		return missing()
+	}
+	if err != nil {
+		return failure()
+	}
+	defer file.Close()
+	c.Response().Header().Set("Cache-Control", "private, no-store")
+	c.Response().Header().Set("X-Content-Type-Options", "nosniff")
+	return c.Stream(http.StatusOK, picture.MimeType, file)
 }

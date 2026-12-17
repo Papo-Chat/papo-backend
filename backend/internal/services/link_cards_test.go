@@ -6,30 +6,34 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
-	"golang.org/x/time/rate"
+	"papo/internal/config"
 	"papo/internal/models"
+	"papo/internal/storage"
 )
 
 func TestSocialGalleryPreservesQuotesAndLegacyPreview(t *testing.T) {
 	t.Setenv("ROBOTS_ENABLED", "false")
-	requests := 0
+	var requests atomic.Int32
 	const raw = "https://x.com/demo/status/10999001"
 	redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
-		requests++
+		requests.Add(1)
 		switch r.URL.String() {
 		case "https://api.fxtwitter.com/2/status/10999001":
 			return redditResponse(r, 200, `{"code":200,"status":{
-				"created_timestamp":1700000000,"text":"`+strings.Repeat("界", 4193)+`",
+				"type":{},"created_at":false,"created_timestamp":1700000000,"text":"`+strings.Repeat("界", 4193)+`",
 				"author":{"name":"Example","screen_name":"demo","avatar_url":"https://pbs.twimg.com/a.png"},
 				"media":{"photos":[{"url":"https://pbs.twimg.com/1.png","altText":"first"},
-					{"url":"https://pbs.twimg.com/bad.png"},{"url":"https://pbs.twimg.com/1.png"},
+					{"url":"https://pbs.twimg.com/bad.png","altText":false},{"url":"https://pbs.twimg.com/1.png"},
 					{"url":"https://pbs.twimg.com/2.png","altText":"last"}]},
 				"quote":{"author":{"screen_name":"example"},"text":"`+strings.Repeat("a", 1025)+`","quote":{"text":"nested"}}
 			}}`), nil
-		case "https://pbs.twimg.com/a.png", "https://pbs.twimg.com/1.png", "https://pbs.twimg.com/2.png":
+		case "https://pbs.twimg.com/1.png":
+			return redditResponse(r, 200, string(pngAvatarBytes(28, 16))), nil
+		case "https://pbs.twimg.com/a.png", "https://pbs.twimg.com/2.png":
 			return redditResponse(r, 200, string(pngAvatarBytes(24, 16))), nil
 		case "https://pbs.twimg.com/bad.png":
 			return redditResponse(r, 404, ""), nil
@@ -41,11 +45,11 @@ func TestSocialGalleryPreservesQuotesAndLegacyPreview(t *testing.T) {
 	user := newTestMessageUser(t)
 	for _, fresh := range []bool{true, false} {
 		card, changed, err := GetOrCreateEmbed(testCtx(), user.ID, raw)
-		if err != nil || changed != fresh || card.Kind != models.CardPost || card.Details == nil {
+		if err != nil || changed != fresh || card.Details == nil {
 			t.Fatalf("post resolution changed=%v err=%v", changed, err)
 		}
 		d := card.Details
-		if d.AuthorHandle != "demo" || d.AuthorName != "Example" || d.PublishedAt == nil || d.PublishedAt.Unix() != 1700000000 || !d.Truncated {
+		if d.AuthorHandle != "demo" || card.Author == nil || card.Author.Name == nil || *card.Author.Name != "Example" || d.PublishedAt == nil || d.PublishedAt.Unix() != 1700000000 || !d.Truncated {
 			t.Fatal("post metadata lost")
 		}
 		if card.Author == nil || card.Author.Media == nil || card.Thumbnail == nil || card.Thumbnail.MediaSHA == nil || *card.Title != "Example (@demo)" || utf8.RuneCountInString(*card.Description) != 4192 {
@@ -58,117 +62,168 @@ func TestSocialGalleryPreservesQuotesAndLegacyPreview(t *testing.T) {
 			t.Fatal("gallery order or identity lost")
 		}
 		data, err := json.Marshal(card)
+		// Independent clients can ignore all new keys and keep the same post.
+		var base struct {
+			Title, Description, Provider string
+			Fields                       []models.EmbedField
+			Thumbnail                    *models.EmbedMedia
+		}
+		if err := json.Unmarshal(data, &base); err != nil || base.Title != "Example (@demo)" ||
+			base.Description != *card.Description || base.Provider != "X" || len(base.Fields) != 1 ||
+			base.Thumbnail == nil || base.Thumbnail.MimeType == nil || base.Thumbnail.Width == nil || *base.Thumbnail.Width != 28 {
+			t.Fatal("base embed contract lost content")
+		}
 		if err != nil || strings.Contains(string(data), "pbs.twimg.com") || strings.Contains(string(data), *card.Thumbnail.MediaSHA) || strings.Contains(string(data), "nested") {
 			t.Fatal("private reference or nested quote escaped")
 		}
 	}
-	if requests != 5 {
-		t.Fatalf("wanted one metadata call, three photos and an avatar, got %d", requests)
+	if requests.Load() != 5 {
+		t.Fatalf("wanted one metadata call, three photos and an avatar, got %d", requests.Load())
 	}
 }
 
-func TestCardKindsAndMetadata(t *testing.T) {
-	for _, tc := range []struct{ path, kind string }{
-		{"https://open.spotify.com/track/123", "track"},
-		{"https://open.spotify.com/album/123", "generic"},
-		{"https://soundcloud.com/artist/title", "track"},
-		{"https://soundcloud.com/artist/sets", "generic"},
-		{"https://soundcloud.com/artist/likes", "generic"},
-		{"https://youtu.be/abcdefghijk", "video"},
-		{"https://youtube.com.example.org/watch?v=abcdefghijk", "generic"},
-		{"https://open.spotify.com.example.org/track/123", "generic"},
-	} {
-		u, _ := url.Parse(tc.path)
-		if kind := providerKind(u, ""); kind != tc.kind {
-			t.Errorf("kind=%s want %s", kind, tc.kind)
+func TestSocialGalleryRefreshKeepsLastCompletePostUntilRemoval(t *testing.T) {
+	t.Setenv("ROBOTS_ENABLED", "false")
+	ctx, cfg := testCtx(), config.LoadConfig()
+	original, _ := url.Parse("https://x.com/demo/status/10999002")
+	var stage int
+	redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "api.fxtwitter.com":
+			if stage == 3 {
+				return redditResponse(r, 200, `{"code":200,"status":{"text":"missing media"}}`), nil
+			}
+			if stage == 4 {
+				return redditResponse(r, 200, `{"code":200,"status":{"text":"removed","media":{"photos":[]}}}`), nil
+			}
+			return redditResponse(r, 200, `{"code":200,"status":{"text":"example","media":{"photos":[
+                {"url":"https://pbs.twimg.com/first"},{"url":"https://pbs.twimg.com/second"},
+                {"url":"https://pbs.twimg.com/same-as-second"}]}}}`), nil
+		case "pbs.twimg.com":
+			if stage == 2 || stage == 1 && r.URL.Path == "/first" {
+				return redditResponse(r, 503, ""), nil
+			}
+			width := 32
+			if r.URL.Path == "/first" {
+				width = 64
+			}
+			return redditResponse(r, 200, string(pngAvatarBytes(width, 16))), nil
+		default:
+			t.Error("unexpected host")
+			return redditResponse(r, 404, ""), nil
+		}
+	})
+	var first models.Embed
+	for stage = 0; stage <= 4; stage++ {
+		fresh, err := fetchTwitterEmbed(ctx, cfg, original, "10999002")
+		if err != nil || fresh.IncompleteMedia != (stage >= 1 && stage <= 3) {
+			t.Fatalf("refresh %d completeness: %v", stage, err)
+		}
+		stored, err := storage.UpsertLinkEmbed(ctx, fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.Retained != fresh.IncompleteMedia {
+			t.Fatal("incorrect refresh notification")
+		}
+		if stage == 4 {
+			if len(stored.Pictures) != 0 || stored.Thumbnail != nil || *stored.Description != "removed" {
+				t.Fatal("confirmed removal ignored")
+			}
+			continue
+		}
+		if stage == 0 {
+			first = stored
+		}
+		if len(stored.Pictures) != 2 || stored.Thumbnail == nil || *stored.Thumbnail.MediaSHA != first.Pictures[0].MediaSHA ||
+			stored.Pictures[0].ID != first.Pictures[0].ID || stored.Pictures[1].ID != first.Pictures[1].ID {
+			t.Fatalf("refresh %d lost cached media", stage)
 		}
 	}
+}
+
+func TestArticleMetadata(t *testing.T) {
 	page, _ := url.Parse("https://example.org/post")
 	body := []byte(`<meta property="og:url" content="https://github.com/demo/repo">
 	<script type="application/ld+json">{"@graph":[{"@type":"Article","wordCount":401,"datePublished":"2025-01-01T12:34:00Z"}]}</script>`)
 	var card models.Embed
-	applyPageCard(&card, page, parseOpenGraph(body, page))
-	if card.Kind != "article" || card.Details == nil || card.Details.ReadingMinutes != 3 || card.Details.PublishedAt == nil {
+	applyPageMetadata(&card, parseOpenGraph(body, page))
+	if card.Details == nil || card.Details.ContentType != "article" || card.Details.WordCount != 401 || card.Details.PublishedAt == nil {
 		t.Fatal("missing structured article data")
 	}
 }
 
-func TestPublicGitHubCardsAndFallback(t *testing.T) {
-	old := githubBudget
-	githubBudget = rate.NewLimiter(rate.Inf, 1)
-	t.Cleanup(func() { githubBudget = old })
+func TestGitHubUsesOnlyPageAndGeneratedOpenGraphImage(t *testing.T) {
 	t.Setenv("ROBOTS_ENABLED", "false")
 	requests := 0
 	redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
 		requests++
-		if r.URL.RawQuery != "" {
-			t.Fatal("query forwarded to provider API")
-		}
-		switch r.URL.Host + r.URL.Path {
-		case "api.github.com/repos/test/repo":
-			return redditResponse(r, 200, `{"full_name":"test/repo","language":"Go","stargazers_count":0,"license":{"spdx_id":"MIT"}}`), nil
-		case "api.github.com/repos/test/repo/pulls/2":
-			return redditResponse(r, 200, `{"number":2,"title":"Change","state":"closed","merged_at":"2026-01-01T00:00:00Z","labels":[{"name":"test"}],"comments":0}`), nil
-		case "api.github.com/repos/test/repo/issues/3":
-			return redditResponse(r, 200, `{"number":3,"title":"Issue","state":"open","comments":4}`), nil
-		case "api.github.com/repos/test/limited":
-			return redditResponse(r, 429, ""), nil
-		case "github.com/test/limited":
-			return redditResponse(r, 200, `<title>Fallback</title>`), nil
+		switch r.URL.Hostname() {
+		case "github.com":
+			return redditResponse(r, 200, `<meta property="og:title" content="Title"><meta property="og:description" content="Description"><meta property="og:image" content="https://opengraph.githubassets.com/example"><meta property="og:image:width" content="1"><script type="application/ld+json">{</script>`), nil
+		case "opengraph.githubassets.com":
+			return redditResponse(r, 200, string(pngAvatarBytes(1280, 640))), nil
 		default:
-			t.Fatal("unexpected GitHub request")
+			t.Fatalf("unexpected request to %s", r.URL.Hostname())
 			return nil, nil
 		}
 	})
 	user := newTestMessageUser(t)
-	for path, kind := range map[string]string{"repo?view=readme": "repository", "repo/pull/2": "pull_request", "repo/issues/3": "issue", "limited": "generic"} {
-		raw := "https://github.com/test/" + path
-		card, _, err := GetOrCreateEmbed(testCtx(), user.ID, raw)
-		if err != nil || card.Kind != kind {
-			t.Fatalf("expected %s got %s err=%v", kind, card.Kind, err)
-		}
-		d := card.Details
-		switch kind {
-		case "repository":
-			if d.Stars == nil || *d.Stars != 0 || d.Language != "Go" || d.License != "MIT" {
-				t.Fatal("repository metadata lost")
-			}
-		case "issue":
-			if d.State != "open" || *d.Comments != 4 {
-				t.Fatal("issue metadata lost")
-			}
-		case "pull_request":
-			if d.State != "merged" || d.Labels[0] != "test" || *d.Comments != 0 {
-				t.Fatal("PR metadata lost")
-			}
-		case "generic":
-			if *card.Title != "Fallback" {
-				t.Fatal("no Open Graph fallback")
-			}
+	for _, path := range []string{"example/repo", "example/repo/issues/1", "example/repo/pull/2"} {
+		card, _, err := GetOrCreateEmbed(testCtx(), user.ID, "https://github.com/"+path)
+		if err != nil || card.FetchMethod != "opengraph" || card.Description == nil || *card.Description != "Description" ||
+			card.Title == nil || *card.Title != "Title" || card.Thumbnail == nil || card.Thumbnail.Width == nil || card.Thumbnail.Height == nil || *card.Thumbnail.Width != 2*(*card.Thumbnail.Height) {
+			t.Fatalf("lost page metadata or image: %v", err)
 		}
 	}
-	if requests != 5 {
-		t.Fatalf("unexpected request count %d", requests)
+	if requests != 6 {
+		t.Fatalf("got %d requests for three pages and their images", requests)
 	}
 }
 
-func TestSocialTargetsAndRedditGallery(t *testing.T) {
-	for _, raw := range []string{"https://github.com.evil.test/a/b", "https://github.com/a/..", "https://github.com/a/b/issues/1/more", "https://github.com/a/b/pull/0", "https://bsky.app/profile/../post/a", "https://bsky.app/profile/user/post/a%2Fb"} {
-		u, _ := url.Parse(raw)
-		if _, ok := githubLink(u); ok || blueskyEndpoint(u) != "" {
-			t.Fatal("invalid target classified")
-		}
-	}
-	u, _ := url.Parse("https://bsky.app/profile/example.test/post/abc?view=1")
-	if blueskyEndpoint(u) != "https://api.fxbsky.app/2/status/example.test/abc" {
-		t.Fatal("wrong Bluesky endpoint")
-	}
+func TestRedditGallery(t *testing.T) {
 	reddit, _ := url.Parse(redditTestPost)
 	target, _ := redditPostTarget(reddit)
 	html := strings.Replace(redditHTML(`<img src="https://i.redd.it/unrelated.png">`), "<p>Olá", `<img src="https://i.redd.it/a.png"><img src="https://i.redd.it/b.png"><img src="https://example.org/tracker"><p>Olá`, 1)
 	meta, err := parseRedditDocument([]byte(html), target)
 	if err != nil || len(meta.photos) != 2 || meta.community != "test" {
 		t.Fatalf("gallery not preserved: %v", err)
+	}
+}
+
+func TestRedditGalleryUsesPageThumbnailWhenInlinePhotosFail(t *testing.T) {
+	t.Setenv("ROBOTS_ENABLED", "false")
+	var requests atomic.Int32
+	client := redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
+		requests.Add(1)
+		if r.URL.Path == "/thumbnail" {
+			return redditResponse(r, 200, string(pngAvatarBytes(32, 16))), nil
+		}
+		return redditResponse(r, 503, ""), nil
+	})
+	var card models.Embed
+	photos := []cardPhoto{{url: "https://i.redd.it/failed"}}
+	addCardPhotos(testCtx(), config.LoadConfig(), client, &card, photos, "https://i.redd.it/thumbnail")
+	if card.Thumbnail == nil || !card.IncompleteMedia || requests.Load() != 2 {
+		t.Fatal("lost distinct thumbnail")
+	}
+	card = models.Embed{}
+	addCardPhotos(testCtx(), config.LoadConfig(), client, &card, photos, photos[0].url)
+	if card.Thumbnail != nil || requests.Load() != 3 {
+		t.Fatal("failed image attempted twice")
+	}
+}
+
+func TestRedditGalleryRequiresACompleteBodyForRemoval(t *testing.T) {
+	reddit, _ := url.Parse(redditTestPost)
+	target, _ := redditPostTarget(reddit)
+	page := redditHTML("")
+	before, _, _ := strings.Cut(page, `<div id="t3_`)
+	for _, body := range []string{before, strings.TrimSuffix(page, "</div>"), page} {
+		meta, err := parseRedditDocument([]byte(body), target)
+		if err != nil || meta.incompleteMedia != (body != page) {
+			t.Fatalf("misidentified incomplete body: %v", err)
+		}
 	}
 }
 
@@ -182,10 +237,6 @@ func TestSocialPosterIsNotAGalleryAndNumbersAreOptional(t *testing.T) {
  "duration":"7.4","width":"640","height":false}]}}}`), nil
 		case "https://pbs.twimg.com/thumb.png":
 			return redditResponse(r, 200, string(pngAvatarBytes(24, 16))), nil
-		case "https://api.fxbsky.app/2/status/example.test/postid":
-			return redditResponse(r, 200, `{"code":200,"status":{"author":{"screen_name":"example.test","avatar_url":"https://cdn.bsky.app.example.org/invalid"},"quote":{"text":"quote","media":{"photos":[{"url":"https://example.org/invalid"},{"url":"https://cdn.bsky.app/photo"}]}}}}`), nil
-		case "https://cdn.bsky.app/photo":
-			return redditResponse(r, 200, string(pngAvatarBytes(24, 16))), nil
 		default:
 			t.Fatal("unexpected provider request")
 			return nil, nil
@@ -196,10 +247,7 @@ func TestSocialPosterIsNotAGalleryAndNumbersAreOptional(t *testing.T) {
 	if err != nil || card.Thumbnail == nil || len(card.Pictures) != 0 || card.Video == nil || card.Video.Width == nil || *card.Video.Width != 640 || card.Video.Height != nil || card.Details.DurationSeconds != 8 || card.Details.PublishedAt != nil {
 		t.Fatalf("video metadata regression: %v", err)
 	}
-	post, _, err := GetOrCreateEmbed(testCtx(), user.ID, "https://bsky.app/profile/example.test/post/postid")
-	if err != nil || post.Kind != models.CardPost || post.Details == nil || !post.Details.MediaFromQuote || len(post.Pictures) != 1 || post.Author != nil {
-		t.Fatalf("Bluesky quote gallery regression: %v", err)
-	}
+
 }
 
 func TestCardTrackDurationIsOptional(t *testing.T) {

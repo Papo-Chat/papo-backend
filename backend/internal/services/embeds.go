@@ -365,9 +365,9 @@ type fxTwitterStatusResponse struct {
 }
 
 type fxTwitterStatus struct {
-	Type      string         `json:"type"`
+	Type      providerText   `json:"type"`
 	Timestamp providerNumber `json:"created_timestamp"`
-	CreatedAt string         `json:"created_at"`
+	CreatedAt providerText   `json:"created_at"`
 	Text      string         `json:"text"`
 	Author    fxTwitterUser  `json:"author"`
 	Media     fxTwitterMedia `json:"media"`
@@ -379,9 +379,9 @@ type fxTwitterStatus struct {
 }
 
 type fxTwitterUser struct {
-	Avatar     string `json:"avatar_url"`
-	Name       string `json:"name"`
-	ScreenName string `json:"screen_name"`
+	Avatar     providerText `json:"avatar_url"`
+	Name       string       `json:"name"`
+	ScreenName string       `json:"screen_name"`
 }
 
 type fxTwitterMedia struct {
@@ -393,8 +393,8 @@ type fxTwitterMedia struct {
 }
 
 type fxTwitterPhoto struct {
-	Alt string `json:"altText"`
-	URL string `json:"url"`
+	Alt providerText `json:"altText"`
+	URL string       `json:"url"`
 }
 
 type fxTwitterVideo struct {
@@ -595,11 +595,12 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 
 	// 4. X/Twitter: API JSON oficial do FxEmbed.
 	if isTwitterStatus {
-		embed, err := fetchSocialEmbed(ctx, cfg, u, "https://api.fxtwitter.com/2/status/"+statusID, "X")
+		embed, err := fetchTwitterEmbed(ctx, cfg, u, statusID)
 		if err != nil {
 			return models.Embed{}, false, err
 		}
-		return saveProviderCard(ctx, embed)
+		embed, err = storage.UpsertLinkEmbed(ctx, embed)
+		return embed, err == nil && !embed.Retained, err
 	}
 
 	// Links de mídia direto (CDNs do Tenor/GIPHY/Klipy e subdomínios GIF do
@@ -623,19 +624,7 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 	// PT-BR: O Reddit usa seu documento oficial de incorporação, com alternativa limitada ao oEmbed oficial.
 	if isRedditPostURL(u) {
 		embed, err := fetchRedditPostEmbed(ctx, cfg, u)
-		return embed, err == nil, err
-	}
-
-	// Only pass validated public identifiers to provider APIs, never query strings.
-	if endpoint := blueskyEndpoint(u); endpoint != "" {
-		if embed, err := fetchSocialEmbed(ctx, cfg, u, endpoint, "Bluesky"); err == nil {
-			return saveProviderCard(ctx, embed)
-		}
-	}
-	if target, ok := githubLink(u); ok {
-		if embed, err := fetchGitHubCard(ctx, cfg, normalized, target); err == nil {
-			return saveProviderCard(ctx, embed)
-		}
+		return embed, err == nil && !embed.Retained, err
 	}
 
 	// 6. oEmbed first (host allowlistado) — falha → fallback para OpenGraph.
@@ -673,7 +662,7 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 		Description: nullableText(truncateRune(metadata.description, embedDescriptionMax)),
 		SiteName:    nullableText(truncateRune(metadata.siteName, embedSiteNameMax)),
 	}
-	applyPageCard(&embed, u, metadata)
+	applyPageMetadata(&embed, metadata)
 	// og:url é a URL canônica declarada pelo site; ausente → a própria URL
 	// normalizada (chave do cache).
 	pageURL := metadata.canonicalURL
@@ -689,12 +678,6 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 	// 9. Imagem (og:image): robots na origem da imagem + thumbnail na media.
 	if metadata.imageURL != "" {
 		if media, err := downloadEmbedImage(ctx, cfg, metadata.imageURL); err == nil {
-			if metadata.imageWidth > 0 {
-				media.Width = &metadata.imageWidth
-			}
-			if metadata.imageHeight > 0 {
-				media.Height = &metadata.imageHeight
-			}
 			embed.Thumbnail = media
 		}
 		// sem imagem → embed só com title/description (aceitável, §6.2 passo 9)
@@ -743,9 +726,8 @@ func fetchOEmbedLinkEmbed(ctx context.Context, cfg *config.Config, target *url.U
 		Author:      oEmbedAuthor(result),
 	}
 
-	embed.Kind = providerKind(target, result.Type)
-	if result.Duration.seconds() > 0 && (embed.Kind == models.CardTrack || embed.Kind == models.CardVideo) {
-		embed.Details = &models.EmbedDetails{DurationSeconds: result.Duration.seconds()}
+	if seconds := result.Duration.seconds(); seconds > 0 || result.Type == "video" {
+		embed.Details = &models.EmbedDetails{DurationSeconds: seconds, ContentType: truncateRune(result.Type, 64)}
 	}
 	// Embed do YouTube: derivado de padrão hardcoded da URL (§9.4), nunca do
 	// campo html da resposta.
@@ -858,7 +840,8 @@ var whitespaceRe = regexp.MustCompile(`\s+`)
 type openGraphMetadata struct {
 	pageKind        string
 	published       string
-	readingMinutes  int
+	wordCount       int
+	article         bool
 	durationSeconds int
 	title           string
 	description     string
@@ -1270,9 +1253,4 @@ func OpenEmbedVideo(
 	}
 
 	return resp, release, nil
-}
-
-func saveProviderCard(ctx context.Context, card models.Embed) (models.Embed, bool, error) {
-	saved, err := storage.UpsertLinkEmbed(ctx, card)
-	return saved, err == nil, err
 }

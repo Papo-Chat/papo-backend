@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"papo/internal/config"
@@ -58,29 +59,61 @@ type cardPhoto struct {
 }
 
 func addCardPhotos(ctx context.Context, cfg *config.Config, client *http.Client, embed *models.Embed, photos []cardPhoto, fallback string) {
-	if len(photos) == 0 && fallback != "" && len(fallback) <= embedURLMax && ctx.Err() == nil {
-		if media, err := downloadEmbedImageWithClient(ctx, cfg, fallback, client); err == nil {
-			embed.Thumbnail = media
-		} else {
-			// Provider errors can contain signed URLs. Keep only the error type.
-			utils.Errorf("Embed: miniatura indisponível (%T)", err)
-		}
+	if len(photos) > 0 {
+		downloadCardPhotos(ctx, cfg, client, embed, photos)
+	}
+	if embed.Thumbnail != nil || fallback == "" || len(photos) >= models.MaxEmbedPictures {
 		return
 	}
 	for _, photo := range photos {
-		if ctx.Err() != nil {
-			break
+		if photo.url == fallback {
+			return
 		}
-		media, err := downloadEmbedImageWithClient(ctx, cfg, photo.url, client)
-		if err != nil {
+	}
+	if len(fallback) > embedURLMax || ctx.Err() != nil {
+		embed.IncompleteMedia = true
+		return
+	}
+	media, err := downloadEmbedImageWithClient(ctx, cfg, fallback, client)
+	if err != nil {
+		embed.IncompleteMedia = true
+		return
+	}
+	embed.Thumbnail = media
+}
+
+func downloadCardPhotos(ctx context.Context, cfg *config.Config, client *http.Client, embed *models.Embed, photos []cardPhoto) {
+	// A pair of workers shares the crawl deadline and existing outbound
+	// semaphore. Only the caller mutates the embed, in provider order.
+	results := make([]*models.EmbedMedia, len(photos))
+	var workers sync.WaitGroup
+	const parallel = 2
+	for start := 0; start < min(parallel, len(photos)); start++ {
+		workers.Go(func() {
+			for i := start; i < len(photos) && ctx.Err() == nil; i += parallel {
+				if media, err := downloadEmbedImageWithClient(ctx, cfg, photos[i].url, client); err == nil {
+					results[i] = media
+				}
+			}
+		})
+	}
+	workers.Wait()
+	seen := make(map[string]bool, len(photos))
+	for i, media := range results {
+		if media == nil {
+			embed.IncompleteMedia = true
 			continue
 		}
+		if seen[*media.MediaSHA] {
+			continue
+		}
+		seen[*media.MediaSHA] = true
 		if embed.Thumbnail == nil {
 			embed.Thumbnail = media
 		}
 		embed.Pictures = append(embed.Pictures, models.EmbedPicture{
 			MediaSHA: *media.MediaSHA, MimeType: *media.MimeType, Width: media.Width, Height: media.Height,
-			AltText: truncateRune(strings.TrimSpace(photo.alt), 1024),
+			AltText: truncateRune(strings.TrimSpace(photos[i].alt), 1024),
 		})
 	}
 }
