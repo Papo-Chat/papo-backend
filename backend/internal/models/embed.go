@@ -50,8 +50,9 @@ type Embed struct {
 	FetchedAt *time.Time `json:"fetched_at,omitempty"`
 
 	// CacheKey é a URL normalizada que identifica o cache do link embed
-	// (nulo em embed customizado). Não é exposto pela API.
-	CacheKey *string `json:"-"`
+	// (nulo em embed customizado). Sai como source_url: é o próprio link da
+	// mensagem, e o cliente o usa para saber qual link do texto gerou o embed.
+	CacheKey *string `json:"source_url,omitempty"`
 
 	// ThumbnailFilePath é o caminho do blob da thumbnail em disco, resolvido
 	// do hash pelo service (GET /embeds/:embed_id).

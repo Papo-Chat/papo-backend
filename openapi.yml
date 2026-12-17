@@ -4638,6 +4638,16 @@ components:
             URL da página exibida (og:url quando o site declara; caso contrário
             a URL do link). Em embed customizado, a URL informada por quem
             criou o embed.
+        source_url:
+          type: string
+          format: uri
+          description: >
+            Link da mensagem que gerou este preview, normalizado como a chave
+            do cache (scheme e host em minúsculas, sem porta padrão nem
+            fragmento; `www.` ganha `https://`). Difere de `url` quando o site
+            declara outra URL canônica. Ausente em embed customizado. O
+            cliente compara com os links do texto para saber a qual deles o
+            preview pertence.
         title:
           type: string
           nullable: true

@@ -68,8 +68,9 @@ func TestSocialGalleryPreservesQuotesAndLegacyPreview(t *testing.T) {
 			Title, Description, Provider string
 			Fields                       []models.EmbedField
 			Thumbnail                    *models.EmbedMedia
+			SourceURL                    string `json:"source_url"`
 		}
-		if err := json.Unmarshal(data, &base); err != nil || base.Title != "Example (@demo)" ||
+		if err := json.Unmarshal(data, &base); err != nil || base.SourceURL != raw || base.Title != "Example (@demo)" ||
 			base.Description != *card.Description || base.Provider != "X" || len(base.Fields) != 1 ||
 			base.Thumbnail == nil || base.Thumbnail.MimeType == nil || base.Thumbnail.Width == nil || *base.Thumbnail.Width != 28 {
 			t.Fatal("base embed contract lost content")
