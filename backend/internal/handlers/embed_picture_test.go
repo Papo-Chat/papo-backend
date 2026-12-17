@@ -25,9 +25,17 @@ func TestGalleryPictureRequiresReadableParent(t *testing.T) {
 		URL:         &key,
 		Pictures:    []models.EmbedPicture{{MediaSHA: newTestMediaHash(t, data)}},
 	}
+	input.SiteIcon = &models.EmbedPicture{MediaSHA: input.Pictures[0].MediaSHA}
 	card := newEmbedRoute(t, e, channel.ID, token, input)
 	path := "/embeds/" + card.ID + "/pictures/" + card.Pictures[0].ID
 	closeChannelRoute(t, e, channel.ID, token)
+	icon := "/embeds/" + card.ID + "/pictures/" + card.SiteIcon.ID
+	if got := do(t, e, http.MethodGet, icon, nil, authCookie(other)); got.Code != 404 {
+		t.Fatalf("non-reader got icon status %d", got.Code)
+	}
+	if got := do(t, e, http.MethodGet, icon, nil, authCookie(token)); got.Code != 200 || !bytes.Equal(got.Body.Bytes(), data) {
+		t.Fatalf("reader got icon status %d", got.Code)
+	}
 	if got := do(t, e, http.MethodGet, path, nil, nil); got.Code != 401 {
 		t.Fatalf("anonymous got %d", got.Code)
 	}

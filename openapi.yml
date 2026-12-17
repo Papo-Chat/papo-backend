@@ -4607,6 +4607,8 @@ components:
           format: uuid
         details:
           $ref: '#/components/schemas/EmbedDetails'
+        site_icon:
+          $ref: '#/components/schemas/EmbedPicture'
         pictures:
           type: array
           maxItems: 8

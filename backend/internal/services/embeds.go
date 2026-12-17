@@ -698,8 +698,9 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 		}
 	}
 
+	addSiteIcon(ctx, cfg, &embed, metadata.iconURL, finalURL)
 	embed, err = storage.UpsertLinkEmbed(ctx, embed)
-	return embed, err == nil, err
+	return embed, err == nil && !embed.Retained, err
 }
 
 // fetchOEmbedLinkEmbed executa o fluxo oEmbed (§9.3): fetch do endpoint
@@ -771,6 +772,10 @@ func downloadEmbedImage(ctx context.Context, cfg *config.Config, rawImageURL str
 // EN-US: Provider-scoped clients can restrict media redirects without changing image processing or storage.
 // PT-BR: Clientes restritos ao provedor podem limitar redirects sem alterar processamento ou armazenamento.
 func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawImageURL string, client *http.Client) (*models.EmbedMedia, error) {
+	return fetchEmbedImage(ctx, cfg, rawImageURL, client, maxEmbedImageBytes)
+}
+
+func fetchEmbedImage(ctx context.Context, cfg *config.Config, rawImageURL string, client *http.Client, limit int64) (*models.EmbedMedia, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -791,7 +796,7 @@ func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawIm
 	}
 	defer releaseOutboundSlot()
 
-	body, _, err := utils.SafeFetch(ctx, client, maxEmbedImageBytes, u.String())
+	body, _, err := utils.SafeFetch(ctx, client, limit, u.String())
 	if err != nil {
 		return nil, err
 	}
@@ -841,6 +846,7 @@ var whitespaceRe = regexp.MustCompile(`\s+`)
 // título, descrição, URL canônica, site_name, imagem (+dimensões) e vídeo
 // direto (+ tipo e dimensões).
 type openGraphMetadata struct {
+	iconURL         string
 	pageKind        string
 	published       string
 	wordCount       int
@@ -892,6 +898,10 @@ func parseOpenGraph(body []byte, pageURL *url.URL) openGraphMetadata {
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
 			switch n.Data {
+			case "link":
+				if meta.iconURL == "" {
+					meta.iconURL = declaredSiteIcon(n, pageURL)
+				}
 			case "script":
 				readArticleMetadata(n, &meta)
 			case "title":

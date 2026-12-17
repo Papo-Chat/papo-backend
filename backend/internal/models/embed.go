@@ -16,11 +16,13 @@ import "time"
 // GET /embeds/:embed_id/video (relay de vídeo). Campos ausentes são omitidos.
 type Embed struct {
 	// Preserve only the media whose download failed transiently.
+	IncompleteIcon   bool `json:"-"`
 	IncompleteAvatar bool `json:"-"`
 	IncompleteMedia  bool `json:"-"`
 	// Retained indicates a refresh that returned the unchanged cached preview.
 	Retained bool           `json:"-"`
 	Details  *EmbedDetails  `json:"details,omitempty"`
+	SiteIcon *EmbedPicture  `json:"site_icon,omitempty"`
 	Pictures []EmbedPicture `json:"pictures,omitempty"`
 
 	ID          string  `json:"id"`

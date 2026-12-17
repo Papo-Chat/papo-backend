@@ -383,7 +383,7 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 	}
 	defer tx.Rollback()
 
-	partial := e.IncompleteMedia || e.IncompleteAvatar
+	partial := e.IncompleteMedia || e.IncompleteAvatar || e.IncompleteIcon
 	id, err := writeLinkRow(ctx, tx, e, partial)
 	var pictures []models.EmbedPicture
 	if partial && err == sql.ErrNoRows {
@@ -398,6 +398,9 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 				e.Thumbnail = cached.Thumbnail
 			}
 		}
+		if e.IncompleteIcon {
+			e.SiteIcon = cached.SiteIcon
+		}
 		if e.IncompleteAvatar && cached.Author != nil && cached.Author.Media != nil {
 			author := models.EmbedAuthor{}
 			if e.Author != nil {
@@ -409,7 +412,7 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 		// Compare persisted values, ignoring joined media attributes and generated IDs.
 		e.FetchedAt = cached.FetchedAt
 		if (len(pictures) != 0 || samePictures(cached.Pictures, e.Pictures)) &&
-			reflect.DeepEqual(embedInsertArgs(e), embedInsertArgs(cached)) && slices.Equal(e.Fields, cached.Fields) {
+			sameIcon(cached.SiteIcon, e.SiteIcon) && reflect.DeepEqual(embedInsertArgs(e), embedInsertArgs(cached)) && slices.Equal(e.Fields, cached.Fields) {
 			cached.Retained = true
 			return cached, nil
 		}
@@ -423,6 +426,11 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 		if err != nil {
 			return models.Embed{}, err
 		}
+	}
+
+	icon, err := replaceSiteIcon(ctx, tx, id, e.SiteIcon)
+	if err != nil {
+		return models.Embed{}, err
 	}
 
 	// Fields do link embed (ex.: tweet citado de um quote do X): substituídas
@@ -445,6 +453,7 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 
 	stored := embedFromRow(r)
 	stored.Pictures = pictures
+	stored.SiteIcon = icon
 	stored.Fields = e.Fields
 	return stored, nil
 }
@@ -534,7 +543,8 @@ func readEmbed(ctx context.Context, db embedQuery, row rowScanner) (models.Embed
 		if err != nil {
 			return models.Embed{}, err
 		}
-		embed.Pictures = pictures[embed.ID]
+		embed.Pictures = pictures[embed.ID].gallery
+		embed.SiteIcon = pictures[embed.ID].icon
 	}
 	fields, err := listEmbedFields(ctx, db, []string{embed.ID})
 	if err != nil {
@@ -771,7 +781,8 @@ func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[strin
 		for i := range embedsByMessage[messageID] {
 			embed := &embedsByMessage[messageID][i]
 			embed.Fields = fields[embed.ID]
-			embed.Pictures = pictures[embed.ID]
+			embed.Pictures = pictures[embed.ID].gallery
+			embed.SiteIcon = pictures[embed.ID].icon
 		}
 	}
 
