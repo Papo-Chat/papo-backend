@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"papo/internal/models"
 	"papo/internal/utils"
 )
 
@@ -33,6 +34,8 @@ var oembedProviders = map[string]string{
 // oembedResult é o subconjunto da resposta oEmbed usado (§9.2). O campo
 // html NUNCA é lido/gravado (descartado por construção).
 type oembedResult struct {
+	Width        providerNumber `json:"width"`
+	Height       providerNumber `json:"height"`
 	Duration     providerNumber `json:"duration"`
 	Title        string         `json:"title"`
 	ProviderName string         `json:"provider_name"`
@@ -123,3 +126,25 @@ func youtubeEmbedURL(target *url.URL) string {
 	}
 	return "https://www.youtube.com/embed/" + id
 }
+
+// playerMedia preserves the provider's suggested player shape independently of
+// the thumbnail. Only YouTube needs a derived URL. TikTok clients already build
+// their player from the post link, so there is no new URL for the media relay.
+func (result oembedResult) playerMedia(target *url.URL) *models.EmbedMedia {
+	media := &models.EmbedMedia{}
+	if address := youtubeEmbedURL(target); address != "" {
+		media.URL = &address
+	} else if normalizeHost(target.Hostname()) != "tiktok.com" || !tikTokVideoPath.MatchString(target.Path) {
+		return nil
+	}
+
+	width, height := result.Width.dimension(), result.Height.dimension()
+	if result.Type == "video" && width != nil && height != nil {
+		media.Width, media.Height = width, height
+	} else if media.URL == nil {
+		return nil
+	}
+	return media
+}
+
+var tikTokVideoPath = regexp.MustCompile(`^/@[^/]+/video/[0-9]{15,20}/?$`)

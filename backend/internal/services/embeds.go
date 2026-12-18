@@ -725,16 +725,11 @@ func fetchOEmbedLinkEmbed(ctx context.Context, cfg *config.Config, target *url.U
 		Title:       nullableText(truncateRune(result.Title, embedTitleMax)),
 		Provider:    nullableText(truncateRune(result.ProviderName, embedProviderMax)),
 		Author:      oEmbedAuthor(result),
+		Video:       result.playerMedia(target),
 	}
 
 	if seconds := result.Duration.seconds(); seconds > 0 || result.Type == "video" {
 		embed.Details = &models.EmbedDetails{DurationSeconds: seconds, ContentType: truncateRune(result.Type, 64)}
-	}
-	// Embed do YouTube: derivado de padrão hardcoded da URL (§9.4), nunca do
-	// campo html da resposta.
-	if embedURL := youtubeEmbedURL(target); embedURL != "" {
-		embedURLCopy := embedURL
-		embed.Video = &models.EmbedMedia{URL: &embedURLCopy}
 	}
 
 	if result.ThumbnailURL != "" {
