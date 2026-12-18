@@ -11,10 +11,6 @@ type redditTarget struct {
 	share                  bool
 }
 
-func redditHTTPS(u *url.URL) bool {
-	return u != nil && u.Scheme == "https" && u.User == nil && (u.Port() == "" || u.Port() == "443")
-}
-
 func redditToken(value string, max int) bool {
 	if len(value) == 0 || len(value) > max {
 		return false
@@ -28,7 +24,7 @@ func redditToken(value string, max int) bool {
 }
 
 func redditPostTarget(u *url.URL) (redditTarget, bool) {
-	if !redditHTTPS(u) {
+	if !providerHTTPS(u) {
 		return redditTarget{}, false
 	}
 	host := strings.ToLower(u.Hostname())
@@ -84,7 +80,7 @@ func isRedditPostURL(u *url.URL) bool {
 
 func redditImageURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || !redditHTTPS(u) || len(raw) > embedURLMax {
+	if err != nil || !providerHTTPS(u) || len(raw) > embedURLMax {
 		return ""
 	}
 	switch strings.ToLower(u.Hostname()) {
@@ -96,7 +92,7 @@ func redditImageURL(raw string) string {
 
 func redditVideoURL(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || !redditHTTPS(u) || len(raw) > embedURLMax || !strings.HasSuffix(strings.ToLower(u.Path), ".mp4") {
+	if err != nil || !providerHTTPS(u) || len(raw) > embedURLMax || !strings.HasSuffix(strings.ToLower(u.Path), ".mp4") {
 		return ""
 	}
 	if u.Hostname() == "packaged-media.redd.it" || u.Hostname() == "v.redd.it" {

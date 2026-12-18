@@ -146,11 +146,17 @@ func generateStaticThumbnail(content []byte, maxDim int, ctx context.Context) ([
 		return nil, "", 0, 0, fmt.Errorf("dimensões da imagem (%dx%d) excedem o limite", b.Dx(), b.Dy())
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, "", 0, 0, err
+	}
 	// image.Decode devolve os pixels como gravados e ignora o EXIF: a
 	// orientação é lida do original e aplicada depois do resize (menos
 	// pixels). Largura e altura retornadas são as da imagem já em pé.
 	orientation := imageOrientation(content)
 	img = applyOrientation(resizeImage(img, maxDim), orientation)
+	if err := ctx.Err(); err != nil {
+		return nil, "", 0, 0, err
+	}
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
 	return encodeStatic(img, w, h)
 }

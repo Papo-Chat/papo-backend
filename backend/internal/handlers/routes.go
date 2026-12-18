@@ -244,6 +244,9 @@ func RegisterEmbedRoutes(e *echo.Echo, cfg *config.Config) {
 	e.GET("/embeds/:embed_id", func(c echo.Context) error {
 		return GetEmbedHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)
+	e.GET("/embeds/:embed_id/pictures/:picture_id", func(c echo.Context) error {
+		return GetEmbedPictureHandler(cfg.BaseURL, c)
+	}, middleware.JWTMiddleware)
 	e.GET("/embeds/:embed_id/video", func(c echo.Context) error {
 		return GetEmbedVideoHandler(cfg.BaseURL, c)
 	}, middleware.JWTMiddleware)

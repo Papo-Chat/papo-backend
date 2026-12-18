@@ -246,7 +246,7 @@ func TestRedditRedirectBoundariesAndOriginalPolicy(t *testing.T) {
 	sentinel := errors.New("original policy")
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return sentinel }
 	u.Host = "embed.reddit.com"
-	if _, err := scopedRedditClient(client, func(*url.URL) bool { return true }).Get(u.String()); !errors.Is(err, sentinel) {
+	if _, err := scopedProviderClient(client, func(*url.URL) bool { return true }).Get(u.String()); !errors.Is(err, sentinel) {
 		t.Fatalf("caller redirect policy lost: %v", err)
 	}
 }
@@ -313,6 +313,35 @@ func TestRedditProviderStoresThumbnailAndKeepsCache(t *testing.T) {
 	cached, changed, err := GetOrCreateEmbed(testCtx(), user.ID, redditTestPost)
 	if err != nil || changed || cached.ID != stored.ID || requests != 2 {
 		t.Fatalf("cache fetched again: requests=%d changed=%v err=%v", requests, changed, err)
+	}
+}
+
+// O link digitado sai como source_url mesmo quando o Reddit declara outra URL
+// canônica: é por ele que o cliente acha o link do texto que gerou o cartão.
+func TestRedditPreviewKeepsTheMessageLinkBesideItsCanonicalURL(t *testing.T) {
+	t.Setenv("ROBOTS_ENABLED", "false")
+	redditClientFixture(t, func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "embed.reddit.com" {
+			return redditResponse(r, 200, redditHTML("")), nil
+		}
+		t.Fatalf("unexpected media fetch: %s", r.URL)
+		return nil, nil
+	})
+	const typed = "https://old.reddit.com/r/test/comments/abc123/title/"
+	stored, _, err := GetOrCreateEmbed(testCtx(), newTestMessageUser(t).ID, typed+"#top")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		URL       string `json:"url"`
+		SourceURL string `json:"source_url"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil || got.SourceURL != typed || got.URL != redditTestPost {
+		t.Fatalf("esperava source_url %q e url %q, obtive %s", typed, redditTestPost, data)
 	}
 }
 
