@@ -4029,6 +4029,7 @@ func TestBroadcastMessageEmbedsUpdateChannelReadersOnly(t *testing.T) {
 			ID         string `json:"id"`
 			SourceType string `json:"source_type"`
 			URL        string `json:"url"`
+			SourceURL  string `json:"source_url"`
 			Thumbnail  *struct {
 				MimeType *string `json:"mime_type"`
 				MediaSHA *string `json:"media_sha"`
@@ -4052,7 +4053,7 @@ func TestBroadcastMessageEmbedsUpdateChannelReadersOnly(t *testing.T) {
 		t.Fatalf("esperava 1 embed na lista, obtive %d (corpo: %s)", len(event.Embeds), data)
 	}
 	got := event.Embeds[0]
-	if got.ID != embed.ID || got.URL != *embed.URL {
+	if got.ID != embed.ID || got.URL != *embed.URL || got.SourceURL != *embed.CacheKey {
 		t.Errorf("embed inesperado: %+v", got)
 	}
 	if got.SourceType != "link" {

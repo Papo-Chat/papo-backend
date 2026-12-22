@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
+	"slices"
 	"time"
 
 	"papo/internal/models"
@@ -40,7 +42,8 @@ func embedColumns(alias string) string {
 		alias + ".footer_icon, fm.mime_type, fm.size_bytes, " +
 		alias + ".cache_key, " +
 		alias + ".created_at, " +
-		alias + ".fetched_at"
+		alias + ".fetched_at, " + alias + ".details, " +
+		"EXISTS (SELECT 1 FROM embed_pictures ep WHERE ep.embed_id = " + alias + ".id)"
 }
 
 // embedMediaJoins faz o join com a tabela media (LEFT: embed sem mídia é
@@ -95,9 +98,11 @@ type embedRow struct {
 	FooterMimeType  *string
 	FooterSizeBytes *int64
 
-	CacheKey  *string
-	CreatedAt time.Time
-	FetchedAt sql.NullTime
+	CacheKey    *string
+	CreatedAt   time.Time
+	FetchedAt   sql.NullTime
+	Details     cardDetails
+	HasPictures bool
 }
 
 // scanEmbedRowTargets retorna os alvos de Scan na mesma ordem de
@@ -140,6 +145,8 @@ func scanEmbedRowTargets(r *embedRow) []any {
 		&r.CacheKey,
 		&r.CreatedAt,
 		&r.FetchedAt,
+		&r.Details,
+		&r.HasPictures,
 	}
 }
 
@@ -170,6 +177,7 @@ func embedMedia(hash *string, mimeType *string, sizeBytes *int64, width *int, he
 func embedFromRow(r embedRow) models.Embed {
 	embed := models.Embed{
 		ID:          r.ID,
+		Details:     r.Details.value,
 		SourceType:  r.SourceType,
 		FetchMethod: r.FetchMethod,
 		Provider:    r.Provider,
@@ -241,9 +249,9 @@ const embedInsertColumns = `(source_type, fetch_method, cache_key, url, provider
     thumbnail_media, thumbnail_width, thumbnail_height,
     image_media, image_width, image_height,
     video_url, video_type, video_width, video_height,
-    embed_url, footer_text, footer_icon, fetched_at)`
+    embed_url, footer_text, footer_icon, fetched_at, details)`
 
-// embedInsertValues monta a lista de valores do INSERT. O último valor é
+// embedInsertValues monta a lista de valores do INSERT. O valor $26 é
 // fetched_at: $26 para embed customizado (NULL — não foi obtido por fetch) e
 // COALESCE($26, NOW()) para link embed, que é sempre resultado de um fetch
 // (o DEFAULT da coluna não se aplica quando ela é listada explicitamente).
@@ -253,7 +261,7 @@ func embedInsertValues(fetchedAtValue string) string {
      $13, $14, $15,
      $16, $17, $18,
      $19, $20, $21, $22,
-     $23, $24, $25, ` + fetchedAtValue + `)`
+     $23, $24, $25, ` + fetchedAtValue + `, $27)`
 }
 
 // embedInsertArgs ordena os argumentos do INSERT na mesma ordem de
@@ -286,7 +294,7 @@ func embedInsertArgs(e models.Embed) []any {
 		mediaHashArg(e.Thumbnail), mediaWidthArg(e.Thumbnail), mediaHeightArg(e.Thumbnail),
 		mediaHashArg(e.Image), mediaWidthArg(e.Image), mediaHeightArg(e.Image),
 		videoURL, videoType, videoWidth, videoHeight,
-		e.EmbedURL, footerText, footerIcon, fetchedAt,
+		e.EmbedURL, footerText, footerIcon, fetchedAt, cardDetails{e.Details},
 	}
 }
 
@@ -321,32 +329,15 @@ func GetEmbedByCacheKey(ctx context.Context, cacheKey string) (models.Embed, err
 		cacheKey,
 	)
 
-	r, err := scanEmbedRow(row)
-	if err != nil {
-		return models.Embed{}, mapStorageError(err)
-	}
-	return embedFromRow(r), nil
+	return readEmbed(ctx, row)
 }
 
-// UpsertLinkEmbed insere o link embed ou atualiza o registro existente para a
-// mesma cache_key (cache expirado → refetch). fetched_at é atualizado para
-// NOW(). Retorna o registro gravado.
-//
-// O SELECT lê o resultado do RETURNING (não a tabela embeds): a query principal
-// e o CTE de dados compartilham o mesmo snapshot, então a linha
-// inserida/atualizada ainda não seria visível na tabela.
-func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) {
-	args := embedInsertArgs(e)
-
-	tx, err := GetDB().BeginTx(ctx, nil)
-	if err != nil {
-		return models.Embed{}, fmt.Errorf("falha ao iniciar o upsert de link embed: %w", err)
-	}
-	defer tx.Rollback()
-
+// When a download fails, lock the conflicting row without overwriting it.
+// A concurrent first fetch may have populated the gallery while we waited.
+func writeLinkRow(ctx context.Context, tx *sql.Tx, e models.Embed, insertOnly bool) (string, error) {
+	args := append(embedInsertArgs(e), insertOnly)
 	row := tx.QueryRowContext(ctx,
-		`WITH upserted AS (
-		 INSERT INTO embeds `+embedInsertColumns+`
+		`INSERT INTO embeds `+embedInsertColumns+`
 		 VALUES `+embedInsertValues("COALESCE($26, NOW())")+`
 		 ON CONFLICT (cache_key) WHERE cache_key IS NOT NULL DO UPDATE SET
 		    source_type = EXCLUDED.source_type,
@@ -373,48 +364,98 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 		    embed_url = EXCLUDED.embed_url,
 		    footer_text = EXCLUDED.footer_text,
 		    footer_icon = EXCLUDED.footer_icon,
+		    details = EXCLUDED.details,
 		    fetched_at = NOW()
-		 RETURNING id, source_type, fetch_method, provider, site_name, url, title, description, color,
-		    author_name, author_url, author_media,
-		    thumbnail_media, thumbnail_width, thumbnail_height,
-		    image_media, image_width, image_height,
-		    video_url, video_type, video_width, video_height,
-		    embed_url, footer_text, footer_icon, cache_key, created_at, fetched_at
-		 )
-		 SELECT u.id, u.source_type, u.fetch_method, u.provider, u.site_name, u.url, u.title, u.description, u.color,
-		        u.author_name, u.author_url, u.author_media, am.mime_type, am.size_bytes,
-		        u.thumbnail_media, u.thumbnail_width, u.thumbnail_height, tm.mime_type, tm.size_bytes,
-		        u.image_media, u.image_width, u.image_height, im.mime_type, im.size_bytes,
-		        u.video_url, u.video_type, u.video_width, u.video_height,
-		        u.embed_url, u.footer_text, u.footer_icon, fm.mime_type, fm.size_bytes,
-		        u.cache_key, u.created_at, u.fetched_at
-		 FROM upserted u
-		 LEFT JOIN media am ON am.sha_hash = u.author_media
-		 LEFT JOIN media tm ON tm.sha_hash = u.thumbnail_media
-		 LEFT JOIN media im ON im.sha_hash = u.image_media
-		 LEFT JOIN media fm ON fm.sha_hash = u.footer_icon`,
-		args...,
+		 WHERE NOT $28
+		 RETURNING id`, args...,
 	)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
 
-	r, err := scanEmbedRow(row)
+// UpsertLinkEmbed serializes metadata, fields and pictures under the parent lock.
+// A retained preview keeps its revision: clients address the thumbnail and avatar by fetched_at.
+func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) {
+	tx, err := GetDB().BeginTx(ctx, nil)
+	if err != nil {
+		return models.Embed{}, fmt.Errorf("falha ao iniciar o upsert de link embed: %w", err)
+	}
+	defer tx.Rollback()
+
+	partial := e.IncompleteMedia || e.IncompleteAvatar || e.IncompleteIcon
+	id, err := writeLinkRow(ctx, tx, e, partial)
+	var pictures []models.EmbedPicture
+	if partial && err == sql.ErrNoRows {
+		cached, readErr := readEmbed(ctx, tx.QueryRowContext(ctx,
+			"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.cache_key = $1", e.CacheKey))
+		if readErr != nil {
+			return models.Embed{}, readErr
+		}
+		if e.IncompleteMedia {
+			pictures = cached.Pictures
+			if cached.Thumbnail != nil {
+				e.Thumbnail = cached.Thumbnail
+			}
+		}
+		if e.IncompleteIcon {
+			e.SiteIcon = cached.SiteIcon
+		}
+		if e.IncompleteAvatar && cached.Author != nil && cached.Author.Media != nil {
+			author := models.EmbedAuthor{}
+			if e.Author != nil {
+				author = *e.Author
+			}
+			author.Media = cached.Author.Media
+			e.Author = &author
+		}
+		// Compare persisted values, ignoring joined media attributes and generated IDs.
+		e.FetchedAt = cached.FetchedAt
+		if (len(pictures) != 0 || samePictures(cached.Pictures, e.Pictures)) &&
+			sameIcon(cached.SiteIcon, e.SiteIcon) && reflect.DeepEqual(embedInsertArgs(e), embedInsertArgs(cached)) && slices.Equal(e.Fields, cached.Fields) {
+			cached.Retained = true
+			return cached, nil
+		}
+		id, err = writeLinkRow(ctx, tx, e, false)
+	}
 	if err != nil {
 		return models.Embed{}, mapStorageError(err)
+	}
+	if len(pictures) == 0 {
+		pictures, err = replaceEmbedPictures(ctx, tx, id, e.Pictures)
+		if err != nil {
+			return models.Embed{}, err
+		}
+	}
+
+	icon, err := replaceSiteIcon(ctx, tx, id, e.SiteIcon)
+	if err != nil {
+		return models.Embed{}, err
 	}
 
 	// Fields do link embed (ex.: tweet citado de um quote do X): substituídas
 	// a cada refetch para o cache refletir o estado atual do link.
-	if _, err := tx.ExecContext(ctx, "DELETE FROM embed_fields WHERE embed_id = $1", r.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM embed_fields WHERE embed_id = $1", id); err != nil {
 		return models.Embed{}, fmt.Errorf("falha ao substituir as fields do link embed: %w", err)
 	}
-	if err := insertEmbedFields(ctx, tx, r.ID, e.Fields); err != nil {
+	if err := insertEmbedFields(ctx, tx, id, e.Fields); err != nil {
 		return models.Embed{}, err
 	}
 
+	r, err := scanEmbedRow(tx.QueryRowContext(ctx,
+		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $1", id))
+	if err != nil {
+		return models.Embed{}, mapStorageError(err)
+	}
 	if err := tx.Commit(); err != nil {
 		return models.Embed{}, fmt.Errorf("falha ao confirmar o upsert de link embed: %w", err)
 	}
 
-	return embedFromRow(r), nil
+	stored := embedFromRow(r)
+	stored.Pictures = pictures
+	stored.SiteIcon = icon
+	stored.Fields = e.Fields
+	return stored, nil
 }
 
 // CreateCustomEmbed grava um embed customizado (source_type='custom',
@@ -470,6 +511,7 @@ func GetEmbedByID(ctx context.Context, id string) (models.Embed, error) {
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $1",
 		id,
 	)
+
 	return readEmbed(ctx, row)
 }
 
@@ -487,6 +529,7 @@ func GetReadableEmbed(ctx context.Context, id, userID string) (models.Embed, err
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $2 AND "+readableEmbed,
 		userID, id,
 	)
+
 	return readEmbed(ctx, row)
 }
 
@@ -497,7 +540,15 @@ func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 	}
 
 	embed := embedFromRow(r)
-	fields, err := ListEmbedFieldsByEmbedIDs(ctx, []string{embed.ID})
+	if r.HasPictures {
+		pictures, err := listEmbedPictures(ctx, db, []string{embed.ID})
+		if err != nil {
+			return models.Embed{}, err
+		}
+		embed.Pictures = pictures[embed.ID].gallery
+		embed.SiteIcon = pictures[embed.ID].icon
+	}
+	fields, err := listEmbedFields(ctx, db, []string{embed.ID})
 	if err != nil {
 		return models.Embed{}, err
 	}
@@ -509,12 +560,16 @@ func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 // ListEmbedFieldsByEmbedIDs busca as fields de vários embeds em uma única
 // query, ordenadas por (embed_id, position).
 func ListEmbedFieldsByEmbedIDs(ctx context.Context, embedIDs []string) (map[string][]models.EmbedField, error) {
+	return listEmbedFields(ctx, GetDB(), embedIDs)
+}
+
+func listEmbedFields(ctx context.Context, db embedQuery, embedIDs []string) (map[string][]models.EmbedField, error) {
 	fieldsByEmbed := make(map[string][]models.EmbedField, len(embedIDs))
 	if len(embedIDs) == 0 {
 		return fieldsByEmbed, nil
 	}
 
-	rows, err := GetDB().QueryContext(ctx,
+	rows, err := db.QueryContext(ctx,
 		`SELECT embed_id, position, name, value, inline
 		 FROM embed_fields
 		 WHERE embed_id = ANY($1)
@@ -672,8 +727,8 @@ func ReplaceMessageCustomEmbeds(ctx context.Context, messageID string, newEmbedI
 	return nil
 }
 
-// ListEmbedsByMessageIDs busca os embeds de várias mensagens em duas queries
-// (embeds + fields), evitando N+1 na listagem. O mapa é indexado por
+// ListEmbedsByMessageIDs busca os embeds de várias mensagens em lote
+// (embeds, fields, pictures), evitando N+1 na listagem. O mapa é indexado por
 // message_id; mensagens sem embed não aparecem.
 func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[string][]models.Embed, error) {
 	embedsByMessage := make(map[string][]models.Embed, len(messageIDs))
@@ -696,6 +751,7 @@ func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[strin
 	defer rows.Close()
 
 	embedIDs := make([]string, 0)
+	var galleries []string
 	for rows.Next() {
 		var (
 			messageID string
@@ -706,6 +762,9 @@ func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[strin
 		}
 		embed := embedFromRow(r)
 		embedIDs = append(embedIDs, embed.ID)
+		if r.HasPictures {
+			galleries = append(galleries, embed.ID)
+		}
 		embedsByMessage[messageID] = append(embedsByMessage[messageID], embed)
 	}
 	if err := rows.Err(); err != nil {
@@ -716,9 +775,16 @@ func ListEmbedsByMessageIDs(ctx context.Context, messageIDs []string) (map[strin
 	if err != nil {
 		return nil, err
 	}
+	pictures, err := listEmbedPictures(ctx, GetDB(), galleries)
+	if err != nil {
+		return nil, err
+	}
 	for messageID := range embedsByMessage {
 		for i := range embedsByMessage[messageID] {
-			embedsByMessage[messageID][i].Fields = fields[embedsByMessage[messageID][i].ID]
+			embed := &embedsByMessage[messageID][i]
+			embed.Fields = fields[embed.ID]
+			embed.Pictures = pictures[embed.ID].gallery
+			embed.SiteIcon = pictures[embed.ID].icon
 		}
 	}
 

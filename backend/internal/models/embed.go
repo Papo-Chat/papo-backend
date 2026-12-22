@@ -15,6 +15,16 @@ import "time"
 // → tabela media); os bytes são servidos por GET /embeds/:embed_id (imagem) e
 // GET /embeds/:embed_id/video (relay de vídeo). Campos ausentes são omitidos.
 type Embed struct {
+	// Preserve only the media whose download failed transiently.
+	IncompleteIcon   bool `json:"-"`
+	IncompleteAvatar bool `json:"-"`
+	IncompleteMedia  bool `json:"-"`
+	// Retained indicates a refresh that returned the unchanged cached preview.
+	Retained bool           `json:"-"`
+	Details  *EmbedDetails  `json:"details,omitempty"`
+	SiteIcon *EmbedPicture  `json:"site_icon,omitempty"`
+	Pictures []EmbedPicture `json:"pictures,omitempty"`
+
 	ID          string  `json:"id"`
 	SourceType  string  `json:"source_type"`
 	FetchMethod string  `json:"fetch_method"`
@@ -42,8 +52,9 @@ type Embed struct {
 	FetchedAt *time.Time `json:"fetched_at,omitempty"`
 
 	// CacheKey é a URL normalizada que identifica o cache do link embed
-	// (nulo em embed customizado). Não é exposto pela API.
-	CacheKey *string `json:"-"`
+	// (nulo em embed customizado). Sai como source_url: é o próprio link da
+	// mensagem, e o cliente o usa para saber qual link do texto gerou o embed.
+	CacheKey *string `json:"source_url,omitempty"`
 
 	// ThumbnailFilePath é o caminho do blob da thumbnail em disco, resolvido
 	// do hash pelo service (GET /embeds/:embed_id).

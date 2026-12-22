@@ -2406,6 +2406,42 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
 
+  /embeds/{embed_id}/pictures/{picture_id}:
+    get:
+      tags: [Embeds]
+      summary: Imagem da galeria de um embed
+      description: >
+        Retorna a imagem processada pelo servidor, sem consultar o site.
+        Requer read_channel em pelo menos um canal com a mensagem vinculada.
+        Uma imagem removida, de outro embed ou sem acesso retorna 404.
+      parameters:
+        - name: embed_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: picture_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '200':
+          description: Imagem local
+          content:
+            image/webp:
+              schema: {type: string, format: binary}
+            image/jpeg:
+              schema: {type: string, format: binary}
+            image/png:
+              schema: {type: string, format: binary}
+            image/gif:
+              schema: {type: string, format: binary}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
   /embeds/{embed_id}/video:
     get:
       tags: [Embeds]
@@ -4569,6 +4605,19 @@ components:
         id:
           type: string
           format: uuid
+        details:
+          $ref: '#/components/schemas/EmbedDetails'
+        site_icon:
+          $ref: '#/components/schemas/EmbedPicture'
+        pictures:
+          type: array
+          maxItems: 8
+          description: >
+            Fotos disponíveis em ordem de origem. A primeira também é a
+            thumbnail de compatibilidade. A lista exclui capas de vídeo e
+            imagens que não puderam ser obtidas. Pode mudar na renovação.
+          items:
+            $ref: '#/components/schemas/EmbedPicture'
         source_type:
           type: string
           enum: [link, custom]
@@ -4591,6 +4640,16 @@ components:
             URL da página exibida (og:url quando o site declara; caso contrário
             a URL do link). Em embed customizado, a URL informada por quem
             criou o embed.
+        source_url:
+          type: string
+          format: uri
+          description: >
+            Link da mensagem que gerou este preview, normalizado como a chave
+            do cache (scheme e host em minúsculas, sem porta padrão nem
+            fragmento; `www.` ganha `https://`). Difere de `url` quando o site
+            declara outra URL canônica. Ausente em embed customizado. O
+            cliente compara com os links do texto para saber a qual deles o
+            preview pertence.
         title:
           type: string
           nullable: true
@@ -4742,6 +4801,48 @@ components:
         inline:
           type: boolean
           description: true quando a field pode ser renderizada lado a lado
+
+    EmbedDetails:
+      type: object
+      description: >
+        Metadados opcionais. Campos ausentes indicam dados indisponíveis.
+        O texto principal permanece em description (até 4192 caracteres).
+        Use author.name para artista ou canal e thumbnail para a capa.
+      properties:
+        content_type: {type: string, maxLength: 64}
+        author_handle: {type: string, maxLength: 256}
+        published_at: {type: string, format: date-time}
+        truncated:
+          type: boolean
+          description: O servidor cortou a descrição recebida do provedor.
+        quote:
+          $ref: '#/components/schemas/EmbedQuote'
+        media_from_quote: {type: boolean}
+        duration_seconds: {type: integer, minimum: 1, maximum: 86400}
+        word_count: {type: integer, minimum: 1, maximum: 1000000}
+
+    EmbedQuote:
+      type: object
+      description: Uma citação sem aninhamento. Substitui a field de compatibilidade para exibição.
+      properties:
+        author_name: {type: string, maxLength: 256}
+        author_handle: {type: string, maxLength: 256}
+        text: {type: string, maxLength: 4192}
+        published_at: {type: string, format: date-time}
+        truncated: {type: boolean}
+
+    EmbedPicture:
+      type: object
+      required: [id, mime_type]
+      description: >
+        Use GET /embeds/{embed_id}/pictures/{picture_id} com o id desta
+        imagem e o id do embed. As dimensões são em pixels.
+      properties:
+        id: {type: string, format: uuid}
+        mime_type: {type: string}
+        width: {type: integer, minimum: 1}
+        height: {type: integer, minimum: 1}
+        alt_text: {type: string, maxLength: 1024}
 
     EmbedWithImage:
       description: >

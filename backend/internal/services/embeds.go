@@ -3,7 +3,6 @@ package services
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -366,10 +365,13 @@ type fxTwitterStatusResponse struct {
 }
 
 type fxTwitterStatus struct {
-	Text   string         `json:"text"`
-	Author fxTwitterUser  `json:"author"`
-	Media  fxTwitterMedia `json:"media"`
-	Card   *fxTwitterCard `json:"card"`
+	Type      providerText   `json:"type"`
+	Timestamp providerNumber `json:"created_timestamp"`
+	CreatedAt providerText   `json:"created_at"`
+	Text      string         `json:"text"`
+	Author    fxTwitterUser  `json:"author"`
+	Media     fxTwitterMedia `json:"media"`
+	Card      *fxTwitterCard `json:"card"`
 	// Quote é o tweet citado em um quote tweet ("retweet com comentário").
 	// Quando o tweet principal não tem mídia, a mídia vem do citado
 	// (profundidade 1; o FxEmbed já desdobra retweet nativo no próprio status).
@@ -377,8 +379,9 @@ type fxTwitterStatus struct {
 }
 
 type fxTwitterUser struct {
-	Name       string `json:"name"`
-	ScreenName string `json:"screen_name"`
+	Avatar     providerText `json:"avatar_url"`
+	Name       string       `json:"name"`
+	ScreenName string       `json:"screen_name"`
 }
 
 type fxTwitterMedia struct {
@@ -390,12 +393,16 @@ type fxTwitterMedia struct {
 }
 
 type fxTwitterPhoto struct {
-	URL string `json:"url"`
+	Alt providerText `json:"altText"`
+	URL string       `json:"url"`
 }
 
 type fxTwitterVideo struct {
-	URL          string `json:"url"`
-	ThumbnailURL string `json:"thumbnail_url"`
+	Width        providerNumber `json:"width"`
+	Height       providerNumber `json:"height"`
+	Duration     providerNumber `json:"duration"`
+	URL          string         `json:"url"`
+	ThumbnailURL string         `json:"thumbnail_url"`
 }
 
 type fxTwitterCard struct {
@@ -511,67 +518,6 @@ func fxTwitterQuoteFields(quote *fxTwitterStatus) []models.EmbedField {
 	}}
 }
 
-// fetchFxTwitterEmbed obtém o embed de um status do X pela API JSON oficial do
-// FxEmbed (api.fxtwitter.com/2), a superfície estável documentada pelo próprio
-// projeto: os realms fxtwitter/fixupx alteram a resposta por User-Agent e
-// podem redirecionar clientes humanos.
-func fetchFxTwitterEmbed(ctx context.Context, cfg *config.Config, original *url.URL, statusID string) (models.Embed, error) {
-	if statusID == "" {
-		return models.Embed{}, errors.New("tweet id ausente")
-	}
-	if !acquireOutboundSlot() {
-		return models.Embed{}, errors.New("semáforo outbound cheio")
-	}
-	body, _, err := utils.SafeFetch(
-		ctx,
-		outboundHTTPClient(),
-		2<<20,
-		"https://api.fxtwitter.com/2/status/"+url.PathEscape(statusID),
-	)
-	releaseOutboundSlot()
-	if err != nil {
-		return models.Embed{}, err
-	}
-
-	var payload fxTwitterStatusResponse
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return models.Embed{}, fmt.Errorf("FxTwitter: JSON inválido: %w", err)
-	}
-	if payload.Code != http.StatusOK || payload.Status == nil {
-		return models.Embed{}, fmt.Errorf("FxTwitter: status indisponível (code=%d)", payload.Code)
-	}
-
-	title := fxTwitterAuthorLabel(payload.Status.Author)
-	provider := "X"
-
-	cacheKey := original.String()
-	embed := models.Embed{
-		SourceType:  embedSourceLink,
-		FetchMethod: embedFetchOpenGraph,
-		CacheKey:    &cacheKey,
-		URL:         &cacheKey,
-		Title:       nullableText(truncateRune(title, embedTitleMax)),
-		Description: nullableText(truncateRune(strings.TrimSpace(payload.Status.Text), embedDescriptionMax)),
-		Provider:    &provider,
-		Fields:      fxTwitterQuoteFields(payload.Status.Quote),
-	}
-
-	// Mídia: o tweet principal; se não tiver nenhuma, o tweet citado (quote).
-	mediaSource := fxTwitterMediaSource(payload.Status)
-	if videoURL := fxTwitterVideoURL(mediaSource); videoURL != "" {
-		videoURLCopy := videoURL
-		videoType := "video/mp4"
-		embed.Video = &models.EmbedMedia{URL: &videoURLCopy, MimeType: &videoType}
-	}
-	if imageURL := fxTwitterImageURL(mediaSource); imageURL != "" {
-		if media, err := downloadEmbedImage(ctx, cfg, imageURL); err == nil {
-			embed.Thumbnail = media
-		}
-	}
-
-	return storage.UpsertLinkEmbed(ctx, embed)
-}
-
 func embedRobotsAllowed(ctx context.Context, u *url.URL) bool {
 	if isTwitterProxyGIFHost(u.Hostname()) {
 		return true
@@ -647,10 +593,14 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 		return models.Embed{}, false, errors.New("rate limit de embed estourado")
 	}
 
-	// 4. X/Twitter: API JSON oficial do FxEmbed (ver fetchFxTwitterEmbed).
+	// 4. X/Twitter: API JSON oficial do FxEmbed.
 	if isTwitterStatus {
-		embed, err := fetchFxTwitterEmbed(ctx, cfg, u, statusID)
-		return embed, err == nil, err
+		embed, err := fetchTwitterEmbed(ctx, cfg, u, statusID)
+		if err != nil {
+			return models.Embed{}, false, err
+		}
+		embed, err = storage.UpsertLinkEmbed(ctx, embed)
+		return embed, err == nil && !embed.Retained, err
 	}
 
 	// Links de mídia direto (CDNs do Tenor/GIPHY/Klipy e subdomínios GIF do
@@ -674,7 +624,7 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 	// PT-BR: O Reddit usa seu documento oficial de incorporação, com alternativa limitada ao oEmbed oficial.
 	if isRedditPostURL(u) {
 		embed, err := fetchRedditPostEmbed(ctx, cfg, u)
-		return embed, err == nil, err
+		return embed, err == nil && !embed.Retained, err
 	}
 
 	// 6. oEmbed first (host allowlistado) — falha → fallback para OpenGraph.
@@ -712,6 +662,7 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 		Description: nullableText(truncateRune(metadata.description, embedDescriptionMax)),
 		SiteName:    nullableText(truncateRune(metadata.siteName, embedSiteNameMax)),
 	}
+	applyPageMetadata(&embed, metadata)
 	// og:url é a URL canônica declarada pelo site; ausente → a própria URL
 	// normalizada (chave do cache).
 	pageURL := metadata.canonicalURL
@@ -727,12 +678,6 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 	// 9. Imagem (og:image): robots na origem da imagem + thumbnail na media.
 	if metadata.imageURL != "" {
 		if media, err := downloadEmbedImage(ctx, cfg, metadata.imageURL); err == nil {
-			if metadata.imageWidth > 0 {
-				media.Width = &metadata.imageWidth
-			}
-			if metadata.imageHeight > 0 {
-				media.Height = &metadata.imageHeight
-			}
 			embed.Thumbnail = media
 		}
 		// sem imagem → embed só com title/description (aceitável, §6.2 passo 9)
@@ -753,8 +698,9 @@ func GetOrCreateEmbed(ctx context.Context, userID, rawURL string) (models.Embed,
 		}
 	}
 
+	addSiteIcon(ctx, cfg, &embed, metadata.iconURL, finalURL)
 	embed, err = storage.UpsertLinkEmbed(ctx, embed)
-	return embed, err == nil, err
+	return embed, err == nil && !embed.Retained, err
 }
 
 // fetchOEmbedLinkEmbed executa o fluxo oEmbed (§9.3): fetch do endpoint
@@ -779,13 +725,11 @@ func fetchOEmbedLinkEmbed(ctx context.Context, cfg *config.Config, target *url.U
 		Title:       nullableText(truncateRune(result.Title, embedTitleMax)),
 		Provider:    nullableText(truncateRune(result.ProviderName, embedProviderMax)),
 		Author:      oEmbedAuthor(result),
+		Video:       result.playerMedia(target),
 	}
 
-	// Embed do YouTube: derivado de padrão hardcoded da URL (§9.4), nunca do
-	// campo html da resposta.
-	if embedURL := youtubeEmbedURL(target); embedURL != "" {
-		embedURLCopy := embedURL
-		embed.Video = &models.EmbedMedia{URL: &embedURLCopy}
+	if seconds := result.Duration.seconds(); seconds > 0 || result.Type == "video" {
+		embed.Details = &models.EmbedDetails{DurationSeconds: seconds, ContentType: truncateRune(result.Type, 64)}
 	}
 
 	if result.ThumbnailURL != "" {
@@ -823,6 +767,13 @@ func downloadEmbedImage(ctx context.Context, cfg *config.Config, rawImageURL str
 // EN-US: Provider-scoped clients can restrict media redirects without changing image processing or storage.
 // PT-BR: Clientes restritos ao provedor podem limitar redirects sem alterar processamento ou armazenamento.
 func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawImageURL string, client *http.Client) (*models.EmbedMedia, error) {
+	return fetchEmbedImage(ctx, cfg, rawImageURL, client, maxEmbedImageBytes)
+}
+
+func fetchEmbedImage(ctx context.Context, cfg *config.Config, rawImageURL string, client *http.Client, limit int64) (*models.EmbedMedia, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// THUMBNAIL_ENABLED=false: nenhuma imagem de embed (o embed segue apenas
 	// com title/description — best-effort).
 	if !cfg.ThumbnailEnabled {
@@ -836,11 +787,11 @@ func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawIm
 		return nil, errors.New("origem da imagem não permitida pelo robots.txt")
 	}
 	if !acquireOutboundSlot() {
-		return nil, errors.New("semáforo outbound cheio")
+		return nil, errOutboundBusy
 	}
 	defer releaseOutboundSlot()
 
-	body, _, err := utils.SafeFetch(ctx, client, maxEmbedImageBytes, u.String())
+	body, _, err := utils.SafeFetch(ctx, client, limit, u.String())
 	if err != nil {
 		return nil, err
 	}
@@ -854,7 +805,17 @@ func downloadEmbedImageWithClient(ctx context.Context, cfg *config.Config, rawIm
 	if mime == "image/gif" {
 		maxDim = cfg.GIFThumbnailMaxDim
 	}
-	thumb, thumbMime, width, height, err := utils.GenerateThumbnail(body, maxDim, cfg.ThumbnailTimeout)
+	timeout := cfg.ThumbnailTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		if timeout <= 0 || remaining < timeout {
+			timeout = remaining
+		}
+	}
+	thumb, thumbMime, width, height, err := utils.GenerateThumbnail(body, maxDim, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -880,10 +841,16 @@ var whitespaceRe = regexp.MustCompile(`\s+`)
 // título, descrição, URL canônica, site_name, imagem (+dimensões) e vídeo
 // direto (+ tipo e dimensões).
 type openGraphMetadata struct {
-	title        string
-	description  string
-	canonicalURL string
-	siteName     string
+	iconURL         string
+	pageKind        string
+	published       string
+	wordCount       int
+	article         bool
+	durationSeconds int
+	title           string
+	description     string
+	canonicalURL    string
+	siteName        string
 
 	imageURL    string
 	imageWidth  int
@@ -926,6 +893,12 @@ func parseOpenGraph(body []byte, pageURL *url.URL) openGraphMetadata {
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
 			switch n.Data {
+			case "link":
+				if meta.iconURL == "" {
+					meta.iconURL = declaredSiteIcon(n, pageURL)
+				}
+			case "script":
+				readArticleMetadata(n, &meta)
 			case "title":
 				if pageTitle == "" {
 					pageTitle = nodeText(n)
@@ -943,6 +916,12 @@ func parseOpenGraph(body []byte, pageURL *url.URL) openGraphMetadata {
 					}
 				}
 				switch prop {
+				case "og:type":
+					meta.pageKind = strings.ToLower(strings.TrimSpace(content))
+				case "article:published_time":
+					meta.published = content
+				case "video:duration", "music:duration":
+					meta.durationSeconds = parsePositiveInt(content)
 				case "og:title":
 					if ogTitle == "" {
 						ogTitle = content
