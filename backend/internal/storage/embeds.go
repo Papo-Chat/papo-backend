@@ -511,7 +511,8 @@ func GetEmbedByID(ctx context.Context, id string) (models.Embed, error) {
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $1",
 		id,
 	)
-	return readEmbed(ctx, GetDB(), row)
+
+	return readEmbed(ctx, row)
 }
 
 // A cached URL can be shared across channels. Use the same visibility rule
@@ -528,10 +529,11 @@ func GetReadableEmbed(ctx context.Context, id, userID string) (models.Embed, err
 		"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.id = $2 AND "+readableEmbed,
 		userID, id,
 	)
-	return readEmbed(ctx, GetDB(), row)
+
+	return readEmbed(ctx, row)
 }
 
-func readEmbed(ctx context.Context, db embedQuery, row rowScanner) (models.Embed, error) {
+func readEmbed(ctx context.Context, row rowScanner) (models.Embed, error) {
 	r, err := scanEmbedRow(row)
 	if err != nil {
 		return models.Embed{}, mapStorageError(err)
