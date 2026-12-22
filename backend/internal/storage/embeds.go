@@ -329,7 +329,7 @@ func GetEmbedByCacheKey(ctx context.Context, cacheKey string) (models.Embed, err
 		cacheKey,
 	)
 
-	return readEmbed(ctx, GetDB(), row)
+	return readEmbed(ctx, row)
 }
 
 // When a download fails, lock the conflicting row without overwriting it.
