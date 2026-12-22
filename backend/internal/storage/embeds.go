@@ -387,7 +387,7 @@ func UpsertLinkEmbed(ctx context.Context, e models.Embed) (models.Embed, error) 
 	id, err := writeLinkRow(ctx, tx, e, partial)
 	var pictures []models.EmbedPicture
 	if partial && err == sql.ErrNoRows {
-		cached, readErr := readEmbed(ctx, tx, tx.QueryRowContext(ctx,
+		cached, readErr := readEmbed(ctx, tx.QueryRowContext(ctx,
 			"SELECT "+embedColumns("e")+" FROM embeds e"+embedMediaJoins("e")+" WHERE e.cache_key = $1", e.CacheKey))
 		if readErr != nil {
 			return models.Embed{}, readErr
