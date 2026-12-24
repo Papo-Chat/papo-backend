@@ -14,10 +14,9 @@ import (
 // OnTrack, onIncomingTrack nunca anunciava a volta. Aqui a volta é anunciada
 // pelo primeiro pacote RTP novo lido da track, nunca só pela intenção:
 //
-//   - quando o kind para, o reader da track começa (se ainda não lia, por não
-//     ter tido assinante): o que a publicação anterior deixou no buffer do
-//     receiver é lido e descartado enquanto nada está armado, e a confirmação
-//     não depende de alguém assinar;
+//   - o reader da track lê desde que ela chega (ver Peer.fanoutFor): o que a
+//     publicação anterior ainda entrega é lido e descartado enquanto nada está
+//     armado, e a confirmação não depende de alguém assinar;
 //   - quando volta, o anúncio é armado com o sequence number mais novo já
 //     lido: só um pacote mais novo do que ele confirma, nunca um atrasado da
 //     publicação anterior;
@@ -64,31 +63,6 @@ func (p *Peer) bumpPublishEpoch(kind string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.publishEpoch[kind]++
-}
-
-// drainStopped faz o reader da track de kind, que acabou de parar, ler o que
-// ficou no buffer e o que ainda chegar dela.
-func (p *Peer) drainStopped(kind string) {
-	p.mu.Lock()
-	track := p.retainedTrackLocked(kind)
-	p.mu.Unlock()
-	if f := p.fanoutFor(kind, track); f != nil {
-		f.start()
-	}
-}
-
-// retainedTrackLocked é a última track recebida para kind, ativa ou não. O
-// caller segura p.mu.
-func (p *Peer) retainedTrackLocked(kind string) *webrtc.TrackRemote {
-	switch kind {
-	case "video":
-		return p.videoTrack
-	case "screen":
-		return p.screenTrack
-	case "screen_audio":
-		return p.screenAudioTrack
-	}
-	return nil
 }
 
 // armRepublish anuncia kind como publicado de novo, e religa os slots que o

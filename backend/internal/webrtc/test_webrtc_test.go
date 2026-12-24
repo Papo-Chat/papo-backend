@@ -771,7 +771,7 @@ func TestPeerIsOwnedByJoiningClient(t *testing.T) {
 	m := testManager(t, cfg)
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "owner"); err != nil {
+	if err := m.Join("ch", "u", "owner", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	if err := m.Leave("ch", "u", "other-tab"); !errors.Is(err, ErrVoiceNotFound) {
@@ -895,23 +895,23 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	f2 := startedFanout(track2)
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f1
+	pub.audioTrack, pub.fanouts["audio"] = track1, f1
 	pub.mu.Unlock()
 
 	s := &slot{peer: sub}
 	sub.audioSlots = []*slot{s}
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
 	if s.src != track1 {
 		t.Fatal("primeira track não foi vinculada")
 	}
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f2
+	pub.audioTrack, pub.fanouts["audio"] = track2, f2
 	pub.mu.Unlock()
 	f1.destroy()
 
 	// userID/top-K é idêntico; apenas TrackRemote mudou.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
 	if s.src != track2 {
 		t.Fatal("top-K igual impediu rebind da nova TrackRemote")
 	}
@@ -1354,7 +1354,7 @@ func TestPeerIDIdentifiesEachJoin(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("primeiro Join: %v", err)
 	}
 	first := <-joined
@@ -1371,7 +1371,7 @@ func TestPeerIDIdentifiesEachJoin(t *testing.T) {
 	if err := m.Leave("ch", "u", "conn"); err != nil {
 		t.Fatalf("Leave: %v", err)
 	}
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("segundo Join: %v", err)
 	}
 	second := <-joined
@@ -1467,6 +1467,10 @@ func cameraPublisher(t *testing.T, m *Manager, room *Room, userID string) *Peer 
 	pub.activeMidRole["1"] = roleCamera
 	pub.fanouts["video"] = startedFanout(track)
 	pub.mu.Unlock()
+	// Como em produção: só quem está na sala publica.
+	room.mu.Lock()
+	room.peers[userID] = pub
+	room.mu.Unlock()
 	return pub
 }
 
@@ -1563,7 +1567,7 @@ func TestRoomClosedErrorCarriesChannel(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	m.DestroyRoom("ch")
@@ -1602,7 +1606,7 @@ func TestLateLeaveCarriesOldPeerID(t *testing.T) {
 	m.signaler.BroadcastToUsers = func(allowed map[string]bool, event any) {
 		if leave, ok := event.(VoiceLeave); ok && !rejoined {
 			rejoined = true
-			if err := m.Join("ch", "u", "conn"); err != nil {
+			if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 				t.Fatalf("rejoin durante a remoção: %v", err)
 			}
 			received = append(received, leave)
@@ -1610,7 +1614,7 @@ func TestLateLeaveCarriesOldPeerID(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	room := m.getRoom("ch")
@@ -1690,7 +1694,7 @@ func TestLeaveReachesUserWithoutConnectVoice(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	if err := m.Leave("ch", "u", "conn"); err != nil {

@@ -65,7 +65,7 @@ func (c *Client) handleVoiceJoin(raw []byte) {
 		return
 	}
 
-	if err := m.Join(event.ChannelID, c.userID, c.clientID); err != nil {
+	if err := m.Join(event.ChannelID, c.userID, c.clientID, event.ReceiveSlots); err != nil {
 		c.sendVoiceError(err)
 	}
 }

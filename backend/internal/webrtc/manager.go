@@ -105,8 +105,19 @@ type ssrcOwner struct {
 
 type userLimiters struct {
 	signal    *rate.Limiter
+	ice       *rate.Limiter
 	subscribe *rate.Limiter
 }
+
+// Os candidates ICE têm uma cota própria: o cliente envia dezenas de uma vez a
+// cada offer (um por interface, protocolo e servidor STUN/TURN) e, na cota da
+// sinalização, essa rajada fazia recusar o mute e a saída que vinham depois. O
+// burst padrão cabe na fila de renegociação do peer (64). VOICE_SIGNAL_RATE_*
+// maiores que estes valem também aqui, e então é a fila que limita a rajada.
+const (
+	iceCandidateRate  = 20
+	iceCandidateBurst = 60
+)
 
 // manager é o manager global (mesmo padrão do hub: websocket/hub.go).
 // Nil até o main.go criar o manager; GetManager retorna nil nesse caso e os
@@ -207,7 +218,11 @@ func (m *Manager) limiterFor(userID string) *userLimiters {
 	l, ok := m.limiters[userID]
 	if !ok {
 		l = &userLimiters{
-			signal:    rate.NewLimiter(rate.Limit(m.cfg.VoiceSignalRateLimit), m.cfg.VoiceSignalRateBurst),
+			signal: rate.NewLimiter(rate.Limit(m.cfg.VoiceSignalRateLimit), m.cfg.VoiceSignalRateBurst),
+			ice: rate.NewLimiter(
+				rate.Limit(max(iceCandidateRate, m.cfg.VoiceSignalRateLimit)),
+				max(iceCandidateBurst, m.cfg.VoiceSignalRateBurst),
+			),
 			subscribe: rate.NewLimiter(rate.Limit(m.cfg.VoiceSubscribeRateLimit), m.cfg.VoiceSubscribeRateBurst),
 		}
 		m.limiters[userID] = l
@@ -292,7 +307,7 @@ func (m *Manager) userRoomCount(userID string) int {
 // e VOICE_MAX_ROOMS_PER_USER. A permissão de canal (connect_voice) é checada
 // antes, no websocket/client.go. clientID identifica a conexão que pediu o
 // join (o voice_joined vai só para ela, não para todas as conexões do usuário).
-func (m *Manager) Join(channelID, userID, clientID string) error {
+func (m *Manager) Join(channelID, userID, clientID string, want ReceiveSlotsRequest) error {
 	if m.stopped.Load() {
 		return ErrVoiceRoomClosed
 	}
@@ -312,7 +327,7 @@ func (m *Manager) Join(channelID, userID, clientID string) error {
 		if room == nil {
 			room = m.createRoom(channelID)
 		}
-		err := room.addPeer(userID, clientID)
+		err := room.addPeer(userID, clientID, want)
 		if errors.Is(err, ErrVoiceRoomClosed) {
 			// O cleanup venceu a corrida e já removeu a Room do manager.
 			continue
@@ -337,11 +352,10 @@ func (m *Manager) clientPeer(channelID, userID, clientID string) (*Room, *Peer, 
 	return room, peer, nil
 }
 
-// Leave remove o usuário da sala de voz do canal (saída explícita).
+// Leave remove o usuário da sala de voz do canal (saída explícita). Não passa
+// pelo rate limit: recusada, a saída deixaria o usuário na call, e o que se
+// repete é só a entrada, que já é limitada.
 func (m *Manager) Leave(channelID, userID, clientID string) error {
-	if err := m.checkSignal(userID); err != nil {
-		return err
-	}
 	room, peer, err := m.clientPeer(channelID, userID, clientID)
 	if err != nil {
 		return err
@@ -420,6 +434,9 @@ func (m *Manager) ClientOffer(channelID, userID, clientID, sdp string) error {
 		return err
 	}
 
+	// Antes de enfileirar: os candidates chegam logo atrás do offer.
+	peer.noteOfferICE(redundantICELines(sdp))
+
 	cameraOn, screenOn := peer.mediaIntent()
 
 	return peer.enqueue(func() error {
@@ -450,15 +467,18 @@ func (m *Manager) ClientAnswer(channelID, userID, clientID, sdp string) error {
 
 // AddICECandidate entrega um candidate trickle de ICE do cliente.
 func (m *Manager) AddICECandidate(channelID, userID, clientID, candidate, sdpMid string, sdpMLineIndex int) error {
-	if err := m.checkSignal(userID); err != nil {
-		return err
-	}
 	if err := validateCandidate(candidate); err != nil {
 		return err
 	}
 	_, peer, err := m.clientPeer(channelID, userID, clientID)
 	if err != nil {
 		return err
+	}
+	if peer.ignoresICE(sdpMid, sdpMLineIndex) {
+		return nil
+	}
+	if !m.limiterFor(userID).ice.Allow() {
+		return ErrVoiceRateLimited
 	}
 	return peer.enqueue(func() error {
 		return peer.addICECandidate(candidate, sdpMid, sdpMLineIndex)
