@@ -895,7 +895,7 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	f2 := startedFanout(track2)
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f1
+	pub.audioTrack, pub.fanouts["audio"] = track1, f1
 	pub.mu.Unlock()
 
 	s := &slot{peer: sub}
@@ -906,7 +906,7 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	}
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f2
+	pub.audioTrack, pub.fanouts["audio"] = track2, f2
 	pub.mu.Unlock()
 	f1.destroy()
 

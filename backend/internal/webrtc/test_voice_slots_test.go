@@ -4,6 +4,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/pion/webrtc/v4"
 )
 
 // freeVideoSlots conta os slots de vídeo livres de um participante.
@@ -167,5 +169,89 @@ func TestLeaveIsNeverRateLimited(t *testing.T) {
 	}
 	if h.m.getRoom(h.channel).hasPeer(a.userID) {
 		t.Fatal("o usuário continuou na sala depois de sair")
+	}
+}
+
+// slotRoom monta uma sala sem ticker com um assinante de um slot de vídeo e um de
+// áudio, ainda não publicados.
+func slotRoom(t *testing.T) (*Manager, *Room, *Peer) {
+	t.Helper()
+	m := testManager(t, nil)
+	m.signaler.SendToClient = func(string, any) {}
+	room := &Room{
+		m: m, channelID: "voice-channel", peers: make(map[string]*Peer), scores: make(map[string]float64),
+		lastAudioActivity: make(map[string]time.Time), tickerStop: make(chan struct{}),
+	}
+	sub := newPeer(m, room, "sub", "sub-client")
+	t.Cleanup(sub.close)
+	room.peers["sub"] = sub
+	return m, room, sub
+}
+
+// speakerIn acrescenta à sala alguém desmutado; track nil é microfone que ainda
+// não chegou.
+func speakerIn(t *testing.T, m *Manager, room *Room, userID string, track *webrtc.TrackRemote) *Peer {
+	t.Helper()
+	pub := newPeer(m, room, userID, userID+"-client")
+	t.Cleanup(pub.close)
+	pub.mu.Lock()
+	pub.muted = false
+	pub.audioMID = "0"
+	pub.activeMidRole["0"] = roleAudio
+	if track != nil {
+		pub.setTestMicrophone(track)
+	}
+	pub.mu.Unlock()
+	room.mu.Lock()
+	room.peers[userID] = pub
+	room.mu.Unlock()
+	return pub
+}
+
+// setTestMicrophone troca a faixa do microfone como onIncomingTrack, com um
+// reader que não lê. O caller segura p.mu.
+func (p *Peer) setTestMicrophone(track *webrtc.TrackRemote) {
+	p.audioTrack = track
+	if old := p.fanouts["audio"]; old != nil {
+		old.destroy()
+	}
+	p.fanouts["audio"] = startedFanout(track)
+}
+
+// Um cálculo feito antes de o microfone ser trocado não destrói o reader novo:
+// todos os que já ouviam a faixa nova ficariam sem som.
+func TestStaleAudioSyncKeepsTheNewMicrophone(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	sub.publishSlots(nil, []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}}, nil)
+	pub := speakerIn(t, m, room, "user-a", &webrtc.TrackRemote{})
+
+	room.mu.Lock()
+	stale := room.audioSyncsLocked(room.audioViewsLocked(), time.Now())
+	room.mu.Unlock()
+	pub.mu.Lock()
+	pub.setTestMicrophone(&webrtc.TrackRemote{})
+	current := pub.fanouts["audio"]
+	pub.mu.Unlock()
+	room.syncAudio()
+	for _, s := range stale {
+		s.apply()
+	}
+
+	pub.mu.Lock()
+	kept := pub.fanouts["audio"] == current
+	pub.mu.Unlock()
+	if !kept {
+		t.Fatal("o cálculo antigo trocou o reader do microfone novo")
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	fwd := sub.audioSlots[0].fwd
+	if fwd == nil || fwd.fanout != current {
+		t.Fatal("o slot não recebe o microfone novo")
+	}
+	select {
+	case <-fwd.done:
+		t.Fatal("o forwarder do microfone novo foi encerrado")
+	default:
 	}
 }

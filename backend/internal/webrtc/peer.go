@@ -911,19 +911,21 @@ func (p *Peer) hasActiveTrack(kind string) bool {
 }
 
 // fanoutFor retorna o fanout (reader único) da track do kind, criando sob
-// demanda. Retorna nil quando a track é nil ou o peer já fechou. O caller NÃO pode estar segurando
-// p.mu (adquire internamente) — os callers resolvem o fanout ANTES de segurar
-// o lock do subscriber (evita subscriber.mu → publisher.mu).
+// demanda. O caller NÃO pode estar segurando p.mu (adquire internamente) — os
+// callers resolvem o fanout ANTES de segurar o lock do subscriber (evita
+// subscriber.mu → publisher.mu).
 //
 // Se a track do kind mudou (renegociação), o fanout antigo é destruído e um
-// novo é criado para a track nova.
+// novo é criado para a track nova. Retorna nil quando o peer já fechou ou track
+// não é mais a do kind: quem a resolveu antes da troca destruiria o fanout novo
+// e calaria todos os que já o ouvem.
 func (p *Peer) fanoutFor(kind string, track *webrtc.TrackRemote) *fanout {
 	if track == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed || p.storedTrackLocked(kind) != track {
 		return nil
 	}
 	if f := p.fanouts[kind]; f != nil && f.track == track {
@@ -943,6 +945,22 @@ func (p *Peer) fanoutFor(kind string, track *webrtc.TrackRemote) *fanout {
 	f.start()
 
 	return f
+}
+
+// storedTrackLocked retorna a última track recebida do kind, publicando ou não
+// (compare com trackOfKindLocked). O caller segura p.mu.
+func (p *Peer) storedTrackLocked(kind string) *webrtc.TrackRemote {
+	switch kind {
+	case "video":
+		return p.videoTrack
+	case "screen":
+		return p.screenTrack
+	case "screen_audio":
+		return p.screenAudioTrack
+	case "audio":
+		return p.audioTrack
+	}
+	return nil
 }
 
 // stopAllFanouts destrói todos os fanouts do peer (chamado em close).
@@ -1541,8 +1559,8 @@ func (p *Peer) setAudioSet(
 
 		assigned[owner] = true
 
-		// Mesmo publisher e mesma track: não mexe no slot.
-		if s.src == tracks[idx] {
+		// Mesmo publisher, mesma track e mesmo reader: não mexe no slot.
+		if s.src == tracks[idx] && s.fwd != nil && s.fwd.fanout == fanouts[idx] {
 			continue
 		}
 
