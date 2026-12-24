@@ -476,7 +476,7 @@ func (p *Peer) handleOffer(
 	} else if len(collisionUpdates) > 0 {
 		p.sendRouteUpdates(collisionUpdates)
 		for _, target := range collisionPLIs {
-			sendPLIBurst(target.owner.PC(), target.track)
+			sendPLIBurst(target.owner.PC(), target.fanout)
 		}
 	}
 	return nil
@@ -632,7 +632,7 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 	if collisionUpdates, collisionPLIs := p.rotateCollidingVideoSlots(trackSSRC); len(collisionUpdates) > 0 {
 		p.sendRouteUpdates(collisionUpdates)
 		for _, target := range collisionPLIs {
-			sendPLIBurst(target.owner.PC(), target.track)
+			sendPLIBurst(target.owner.PC(), target.fanout)
 		}
 	}
 
@@ -734,7 +734,7 @@ func (p *Peer) rebindSlot(pub *Peer, kind string, track *webrtc.TrackRemote) {
 	p.sendRouteUpdates(updates)
 
 	if rebound && isVideoKind(kind) {
-		sendPLIBurst(pub.PC(), track)
+		sendPLIBurst(pub.PC(), fanout)
 	}
 }
 
@@ -1076,7 +1076,7 @@ func (p *Peer) assignSlot(pub *Peer, kind string) error {
 	if isVideoKind(kind) {
 		// Pion chamada com p.mu solto. Um pequeno burst melhora a recuperação
 		// quando o primeiro PLI coincide com a ativação do encoder/browser.
-		sendPLIBurst(pubPC, track)
+		sendPLIBurst(pubPC, fanout)
 	}
 
 	return nil
@@ -1160,8 +1160,8 @@ func sameAudioRoutes(a, b []VoiceAudioRoute) bool {
 const maxOfferSSRCs = 64
 
 type pliTarget struct {
-	owner *Peer
-	track *webrtc.TrackRemote
+	owner  *Peer
+	fanout *fanout
 }
 
 // collectOfferSSRCs extrai até maxOfferSSRCs valores únicos de a=ssrc:<id>
@@ -1276,7 +1276,7 @@ func (p *Peer) rotateCollidingVideoSlotsLocked(ssrcs []uint32) ([]any, []pliTarg
 			continue
 		}
 		s.assignWithFanout(s.owner, s.kind, s.src, s.fwd.fanout)
-		plis = append(plis, pliTarget{owner: s.owner, track: s.src})
+		plis = append(plis, pliTarget{owner: s.owner, fanout: s.fwd.fanout})
 	}
 	return p.routeUpdatesLocked(before), plis
 }
@@ -1665,19 +1665,23 @@ func (p *Peer) requestKeyframe(track *webrtc.TrackRemote) {
 	sendPLI(pc, track)
 }
 
-func sendPLIBurst(pc *webrtc.PeerConnection, track *webrtc.TrackRemote) {
-	sendPLI(pc, track)
-	if pc == nil || track == nil {
+// sendPLIBurst pede um keyframe e repete o pedido, mas só enquanto alguém ainda o
+// espera: cada um a mais vai inteiro para todos os espectadores, e num link justo
+// enche a fila em que a voz também está.
+func sendPLIBurst(pc *webrtc.PeerConnection, fanout *fanout) {
+	if pc == nil || fanout == nil {
 		return
 	}
+	sendPLI(pc, fanout.track)
 	go func() {
 		for _, delay := range []time.Duration{250 * time.Millisecond, time.Second} {
 			time.Sleep(delay)
 			if pc.ConnectionState() == webrtc.PeerConnectionStateClosed ||
-				pc.ConnectionState() == webrtc.PeerConnectionStateFailed {
+				pc.ConnectionState() == webrtc.PeerConnectionStateFailed ||
+				!fanout.needsKeyframe() {
 				return
 			}
-			sendPLI(pc, track)
+			sendPLI(pc, fanout.track)
 		}
 	}()
 }

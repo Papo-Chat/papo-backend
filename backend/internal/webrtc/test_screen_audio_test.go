@@ -136,7 +136,7 @@ func TestScreenAudioForwarderDoesNotWaitForKeyframe(t *testing.T) {
 	fan := newFanout(&webrtc.TrackRemote{})
 	s := &slot{local: local}
 	f := newForwarder(s, owner, "screen_audio", fan)
-	if f.waitingKeyframe {
+	if f.waitingKeyframe.Load() {
 		t.Fatal("forwarder de screen_audio nasceu esperando keyframe")
 	}
 
@@ -155,7 +155,7 @@ func TestScreenAudioForwarderDoesNotWaitForKeyframe(t *testing.T) {
 	if f.resyncNeeded.Load() {
 		t.Fatal("forwarder não consumiu o pacote")
 	}
-	if f.waitingKeyframe {
+	if f.waitingKeyframe.Load() {
 		t.Fatal("overflow colocou o áudio da tela em espera de keyframe")
 	}
 	if f.wasMuted {

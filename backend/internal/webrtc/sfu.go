@@ -152,7 +152,7 @@ type forwarder struct {
 	once sync.Once
 
 	wasMuted          bool
-	waitingKeyframe   bool
+	waitingKeyframe   atomic.Bool
 	newestSeq         uint16 // pacote de vídeo mais novo que já passou por aqui
 	hasNewestSeq      bool
 	lastKeyframePLIAt time.Time
@@ -178,17 +178,20 @@ func newForwarder(
 		}
 	}
 
-	return &forwarder{
-		routeID:         routeID,
-		routeCSRC:       routeCSRC,
-		slot:            slot,
-		owner:           owner,
-		kind:            kind,
-		fanout:          fanout,
-		ch:              make(chan *rtp.Packet, bufferSize),
-		done:            make(chan struct{}),
-		waitingKeyframe: isVideoKind(kind),
+	f := &forwarder{
+		routeID:   routeID,
+		routeCSRC: routeCSRC,
+		slot:      slot,
+		owner:     owner,
+		kind:      kind,
+		fanout:    fanout,
+		ch:        make(chan *rtp.Packet, bufferSize),
+		done:      make(chan struct{}),
+		// Quem ocupa o slot já pede o primeiro keyframe (sendPLIBurst).
+		lastKeyframePLIAt: time.Now(),
 	}
+	f.waitingKeyframe.Store(isVideoKind(kind))
+	return f
 }
 
 // writeRTP carimba o CSRC traduzido da época de atribuição nos pacotes de
@@ -237,7 +240,7 @@ func (f *forwarder) run() {
 				// Houve overflow local antes do envio. Como o translator esconde
 				// o gap de SSN, continuar o frame produziria corrupção visual no
 				// decoder. Descartamos até um novo keyframe.
-				f.waitingKeyframe = true
+				f.waitingKeyframe.Store(true)
 				f.slot.translator.restart(f)
 				f.lastKeyframePLIAt = time.Time{}
 			}
@@ -261,7 +264,7 @@ func (f *forwarder) run() {
 					f.slot.translator.restart(f)
 					f.wasMuted = false
 				}
-			} else if f.waitingKeyframe {
+			} else if f.waitingKeyframe.Load() {
 				if late || !isVideoKeyframe(f.fanout.track, pkt) {
 					now := time.Now()
 					if f.lastKeyframePLIAt.IsZero() || now.Sub(f.lastKeyframePLIAt) >= 500*time.Millisecond {
@@ -274,7 +277,7 @@ func (f *forwarder) run() {
 				// O primeiro pacote encaminhado para este subscriber deve iniciar
 				// um frame decodificável. Isso evita tela cinza quando ele entra
 				// no meio de um GOP ou perde o keyframe inicial.
-				f.waitingKeyframe = false
+				f.waitingKeyframe.Store(false)
 				f.slot.translator.restart(f)
 			}
 
@@ -400,6 +403,18 @@ func (f *fanout) readLoop() {
 		f.noteRead(pkt.SequenceNumber)
 		f.distribute(pkt)
 	}
+}
+
+// needsKeyframe diz se algum participante ainda espera um keyframe da track.
+func (f *fanout) needsKeyframe() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for s := range f.subs {
+		if s.waitingKeyframe.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // distribute replica o pacote aos forwarders ativos sem alocar uma slice de

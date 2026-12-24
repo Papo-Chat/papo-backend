@@ -1,6 +1,7 @@
 package webrtc
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,4 +310,58 @@ func TestListenersDoNotShareExtensions(t *testing.T) {
 	if got := second.GetExtension(id); got[1] != 0 {
 		t.Fatalf("um ouvinte recebeu o número TWCC do outro: %v", got)
 	}
+}
+
+// Quem assina provoca um keyframe, não uma rajada: cada um a mais vai para todos os
+// espectadores.
+func TestSubscribingAsksForOneKeyframe(t *testing.T) {
+	h, a, b, pub, kind := cameraRoom(t)
+	plis := countPLIs(pub)
+	answered := int64(0)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for seq := uint16(2); ; seq++ {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				key := plis.Load() > answered
+				if key {
+					answered = plis.Load()
+				}
+				writeVP8(pub, seq, keyframeMarker, key)
+			}
+		}
+	}()
+	defer func() { close(stop); <-done }()
+	if err := h.m.Subscribe(h.channel, b.userID, b.clientID, a.userID, kind.kind); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	b.waitCount("o vídeo não chegou", kind.prefix, keyframeMarker, 1)
+	time.Sleep(1400 * time.Millisecond)
+	if got := plis.Load(); got != 1 {
+		t.Fatalf("%d keyframes pedidos por uma assinatura, esperado 1", got)
+	}
+}
+
+// countPLIs conta os keyframes que o SFU pede a quem publica.
+func countPLIs(pub *publication) *atomic.Int64 {
+	count := &atomic.Int64{}
+	go func() {
+		for {
+			packets, _, err := pub.transceiver.Sender().ReadRTCP()
+			if err != nil {
+				return
+			}
+			for _, packet := range packets {
+				if _, ok := packet.(*rtcp.PictureLossIndication); ok {
+					count.Add(1)
+				}
+			}
+		}
+	}()
+	return count
 }

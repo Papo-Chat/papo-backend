@@ -343,7 +343,7 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 	if routesEvent.Routes[1].RTPRouteID != csrcB {
 		t.Fatalf("slot 1 (não colidente) mudou de %#x para %#x", csrcB, routesEvent.Routes[1].RTPRouteID)
 	}
-	if len(plis) != 1 || plis[0].owner != pubA || plis[0].track != pubA.videoTrack {
+	if len(plis) != 1 || plis[0].owner != pubA || plis[0].fanout.track != pubA.videoTrack {
 		t.Fatalf("alvos de PLI = %#v, esperado apenas pubA", plis)
 	}
 
