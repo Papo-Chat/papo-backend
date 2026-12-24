@@ -77,3 +77,66 @@ func TestSubscribeRacingPublisherLeave(t *testing.T) {
 		t.Fatal("o slot ficou preso a um peer fechado")
 	}
 }
+
+// hears diz se sub tem um slot de microfone recebendo pub.
+func hears(sub, pub *Peer) bool {
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	for _, s := range sub.audioSlots {
+		if s.owner == pub {
+			return true
+		}
+	}
+	return false
+}
+
+// Desmutar roteia a voz na hora, não no próximo tick de 1 s.
+func TestUnmuteRoutesImmediately(t *testing.T) {
+	h := newVoiceTestHarness(t)
+	a, b := h.joinCurrent("user-a"), h.joinCurrent("user-b")
+	a.negotiate()
+	b.negotiate()
+	waitForConnected(t, a.pc)
+	waitForConnected(t, b.pc)
+	h.speak(a, nil)
+	b.waitCount("a voz de A não chegou a B", "papo-audio-", micMarker, 1)
+
+	room := h.m.getRoom(h.channel)
+	speaker, listener := room.peer(a.userID), room.peer(b.userID)
+	for i := 0; i < 5; i++ {
+		if err := h.m.SetMuted(h.channel, a.userID, a.clientID, true); err != nil {
+			t.Fatalf("SetMuted(true): %v", err)
+		}
+		room.tick()
+		if hears(listener, speaker) {
+			t.Fatal("A mutado continuou ocupando um slot de B")
+		}
+		if err := h.m.SetMuted(h.channel, a.userID, a.clientID, false); err != nil {
+			t.Fatalf("SetMuted(false): %v", err)
+		}
+		if !hears(listener, speaker) {
+			t.Fatal("A desmutou e B não o recebe até o próximo tick")
+		}
+	}
+}
+
+// Um cálculo de roteamento aplicado com atraso não desfaz um mais novo.
+func TestStaleAudioSyncIsIgnored(t *testing.T) {
+	h := newVoiceTestHarness(t)
+	a, b := h.joinCurrent("user-a"), h.joinCurrent("user-b")
+	a.negotiate()
+	b.negotiate()
+	waitForConnected(t, a.pc)
+	h.speak(a, nil)
+	b.waitCount("a voz de A não chegou a B", "papo-audio-", micMarker, 1)
+
+	room := h.m.getRoom(h.channel)
+	speaker, listener := room.peer(a.userID), room.peer(b.userID)
+	listener.mu.Lock()
+	stale := listener.audioRevision - 1
+	listener.mu.Unlock()
+	listener.setAudioSet(stale, nil, nil, nil)
+	if !hears(listener, speaker) {
+		t.Fatal("um cálculo antigo tirou A dos slots de B")
+	}
+}

@@ -900,7 +900,7 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 
 	s := &slot{peer: sub}
 	sub.audioSlots = []*slot{s}
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
 	if s.src != track1 {
 		t.Fatal("primeira track não foi vinculada")
 	}
@@ -911,7 +911,7 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	f1.destroy()
 
 	// userID/top-K é idêntico; apenas TrackRemote mudou.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
 	if s.src != track2 {
 		t.Fatal("top-K igual impediu rebind da nova TrackRemote")
 	}

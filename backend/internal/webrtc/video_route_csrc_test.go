@@ -230,7 +230,7 @@ func TestAudioAndVideoRouteSnapshotsDecoupled(t *testing.T) {
 	}
 
 	// Mudar áudio só emite voice_audio_routes.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{audioTrack})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{audioTrack})
 	evs := drain()
 	if len(evs) != 1 {
 		t.Fatalf("setAudioSet emitiu %d eventos (%#v), esperado 1", len(evs), evs)

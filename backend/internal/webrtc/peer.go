@@ -131,7 +131,8 @@ type Peer struct {
 	// republish.go).
 	publishEpoch map[string]uint64
 
-	audioSet []string // top-K de áudio atual (p/ detecção de mudança)
+	audioSet      []string // top-K de áudio atual (p/ detecção de mudança)
+	audioRevision uint64   // cálculo de Room.audioSyncsLocked que o definiu
 
 	// routesRevision numera os snapshots de voice_audio_routes e
 	// voice_video_routes deste peer (ver VoiceAudioRoutes.Revision).
@@ -642,6 +643,7 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		// P0: o active-speaker depende de ReadRTP. O reader precisa existir mesmo
 		// sem subscribers, senão scores/top-K nunca nascem.
 		_ = p.fanoutFor("audio", track)
+		p.room.syncAudio()
 	case roleCamera:
 		_ = p.fanoutFor("video", track)
 		// Só anuncia camera_on depois que a track está armazenada e portanto
@@ -845,6 +847,7 @@ func (p *Peer) publishSlots(videoSlots, audioSlots, screenAudioSlots []*slot) {
 			p.sendError(err)
 		}
 	}
+	p.room.syncAudio()
 }
 
 // trackOfKind retorna a track recebida do peer para o kind
@@ -1456,7 +1459,9 @@ func (p *Peer) releaseFrom(pub *Peer, kind string) {
 //
 // Publishers que continuam no conjunto permanecem no mesmo slot.
 // Uma mudança na ordem do ranking não deve reassociar todos os slots.
+// Um cálculo mais antigo que o já aplicado é ignorado.
 func (p *Peer) setAudioSet(
+	revision uint64,
 	set []string,
 	owners []*Peer,
 	tracks []*webrtc.TrackRemote,
@@ -1483,6 +1488,11 @@ func (p *Peer) setAudioSet(
 		p.mu.Unlock()
 		return
 	}
+	if revision < p.audioRevision {
+		p.mu.Unlock()
+		return
+	}
+	p.audioRevision = revision
 	before := p.slotRoutesLocked(routeScopeAudio)
 
 	// Não mantenha referência à slice do caller.
