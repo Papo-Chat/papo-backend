@@ -51,6 +51,9 @@ type Room struct {
 	// Último momento em que o usuário teve áudio significativo.
 	lastAudioActivity map[string]time.Time
 
+	// Numera os cálculos de roteamento de áudio (ver audioSyncsLocked).
+	audioRevision uint64
+
 	tickerStop chan struct{}
 	cleanup    *time.Timer
 }
@@ -334,32 +337,7 @@ func (r *Room) tick() {
 		r.m.cfg.VoiceAudioSlots,
 	)
 
-	type syncPair struct {
-		peer   *Peer
-		set    []string
-		owners []*Peer
-		tracks []*webrtc.TrackRemote
-	}
-
-	syncs := make([]syncPair, 0, len(views))
-
-	for id, view := range views {
-		set := r.audioSetLocked(
-			id,
-			view.current,
-			now,
-			views,
-		)
-
-		owners, tracks := resolveAudioFromViews(set, views)
-
-		syncs = append(syncs, syncPair{
-			peer:   view.peer,
-			set:    set,
-			owners: owners,
-			tracks: tracks,
-		})
-	}
+	syncs := r.audioSyncsLocked(views, now)
 
 	topKChanged := !sameStringSlice(roomTopK, r.lastTopK)
 
@@ -381,7 +359,10 @@ func (r *Room) tick() {
 	r.mu.Unlock()
 
 	for _, s := range syncs {
-		s.peer.setAudioSet(s.set, s.owners, s.tracks)
+		s.apply()
+	}
+	for _, view := range views {
+		view.peer.measuredLink().tick(now)
 	}
 
 	if topKChanged {
@@ -390,6 +371,56 @@ func (r *Room) tick() {
 			ChannelID: r.channelID,
 			UserIDs:   roomTopK,
 		})
+	}
+}
+
+// audioSync é o áudio que um subscriber deve receber.
+type audioSync struct {
+	peer     *Peer
+	revision uint64
+	set      []string
+	owners   []*Peer
+	tracks   []*webrtc.TrackRemote
+}
+
+func (s audioSync) apply() {
+	s.peer.setAudioSet(s.revision, s.set, s.owners, s.tracks)
+}
+
+// audioSyncsLocked calcula o áudio de cada subscriber (excluindo ele mesmo). O
+// resultado é aplicado sem r.mu, e dois cálculos podem ser aplicados fora de
+// ordem: a revisão deixa valer o mais novo. O caller segura r.mu.
+func (r *Room) audioSyncsLocked(views map[string]audioPeerView, now time.Time) []audioSync {
+	r.audioRevision++
+	syncs := make([]audioSync, 0, len(views))
+	for id, view := range views {
+		set := r.audioSetLocked(id, view.current, now, views)
+		owners, tracks := resolveAudioFromViews(set, views)
+		syncs = append(syncs, audioSync{
+			peer:     view.peer,
+			revision: r.audioRevision,
+			set:      set,
+			owners:   owners,
+			tracks:   tracks,
+		})
+	}
+	return syncs
+}
+
+// syncAudio roteia o áudio na hora, sem esperar o próximo tick: quem desmuta,
+// começa a enviar o microfone ou acaba de receber os slots perderia até um
+// segundo de voz.
+func (r *Room) syncAudio() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	syncs := r.audioSyncsLocked(r.audioViewsLocked(), time.Now())
+	r.mu.Unlock()
+
+	for _, s := range syncs {
+		s.apply()
 	}
 }
 
@@ -554,35 +585,7 @@ func (r *Room) removePeer(peer *Peer) {
 	if len(r.peers) == 0 {
 		r.scheduleCleanupLocked()
 	}
-	now := time.Now()
-	views := r.audioViewsLocked()
-
-	type syncPair struct {
-		peer   *Peer
-		set    []string
-		owners []*Peer
-		tracks []*webrtc.TrackRemote
-	}
-
-	syncs := make([]syncPair, 0, len(views))
-
-	for id, view := range views {
-		set := r.audioSetLocked(
-			id,
-			view.current,
-			now,
-			views,
-		)
-
-		owners, tracks := resolveAudioFromViews(set, views)
-
-		syncs = append(syncs, syncPair{
-			peer:   view.peer,
-			set:    set,
-			owners: owners,
-			tracks: tracks,
-		})
-	}
+	syncs := r.audioSyncsLocked(r.audioViewsLocked(), time.Now())
 	r.mu.Unlock()
 
 	// Limpa o tracking de salas do usuário (VOICE_MAX_ROOMS_PER_USER). É aqui
@@ -596,7 +599,7 @@ func (r *Room) removePeer(peer *Peer) {
 	// resincroniza o áudio (o top-K já não inclui o peer que saiu).
 	for _, s := range syncs {
 		s.peer.releaseAllFrom(peer)
-		s.peer.setAudioSet(s.set, s.owners, s.tracks)
+		s.apply()
 	}
 	ownerClient := peer.ownerClientID()
 	peer.close()
@@ -736,6 +739,9 @@ func (r *Room) setMuted(userID string, muted bool) {
 		}
 
 		r.mu.Unlock()
+	} else {
+		// Antes do broadcast, que consulta o banco para achar a audiência.
+		r.syncAudio()
 	}
 
 	r.broadcastState(state)

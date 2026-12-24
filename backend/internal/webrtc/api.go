@@ -7,8 +7,6 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
-	"github.com/pion/interceptor/pkg/cc"
-	"github.com/pion/interceptor/pkg/gcc"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 )
@@ -24,6 +22,8 @@ type webrtcAPI struct {
 	// — VOICE_ICE_UDP_PORT). Nil quando o mux está desligado (porta 0).
 	// Encerrado em Manager.Shutdown.
 	iceMux ice.UDPMux
+	// downlinks entrega a cada peer a medida do link dele (downlink.go).
+	downlinks *downlinks
 }
 
 // videoCodecCapability mapeia o nome do codec (VOICE_VIDEO_CODEC) para a
@@ -62,15 +62,18 @@ func videoCodecCapability(name string) (webrtc.RTPCodecParameters, bool) {
 	}
 }
 
+// srtpReplayWindow é a janela de replay do SRTP, em pacotes (a mesma ordem do
+// libwebrtc, que usa 1024).
+const srtpReplayWindow = 1024
+
 // newSharedAPI monta a API compartilhada (D6/D9):
 //   - MediaEngine: opus (áudio) + codec de vídeo da sala (D6);
 //   - header extensions: audio-level (RFC 6464, detecção de active speaker) e
-//     abs-send-time (insumo do GCC);
-//     TWCC feedback vem dos defaults; a extensão TWCC nos pacotes
-//     de saída é registrada explicitamente abaixo para o GCC send-side.
+//     abs-send-time; a extensão e o feedback TWCC vêm dos defaults;
 //   - interceptors: NACK/RTX (ambos sentidos) + RTCP reports + TWCC + stats
-//     (RegisterDefaultInterceptors), GCC (SendSideBWE, com pacer próprio) e o
-//     interceptor de audio-level (RFC 6464, não existe no pion — active_speaker.go).
+//     (RegisterDefaultInterceptors), a medida do link de cada participante, que
+//     numera os envios para o TWCC (downlink.go), e o de audio-level (RFC 6464,
+//     não existe no pion — active_speaker.go).
 func newSharedAPI(cfg *config.Config, m *Manager) (*webrtcAPI, error) {
 	videoCodec, ok := videoCodecCapability(cfg.VoiceVideoCodec)
 	if !ok {
@@ -97,7 +100,7 @@ func newSharedAPI(cfg *config.Config, m *Manager) (*webrtcAPI, error) {
 	); err != nil {
 		return nil, err
 	}
-	// abs-send-time nas m-lines de vídeo: insumo da estimativa de banda GCC (D9).
+	// abs-send-time nas m-lines de vídeo (D9).
 	if err := mediaEngine.RegisterHeaderExtension(
 		webrtc.RTPHeaderExtensionCapability{URI: sdp.ABSSendTimeURI}, webrtc.RTPCodecTypeVideo,
 	); err != nil {
@@ -106,33 +109,14 @@ func newSharedAPI(cfg *config.Config, m *Manager) (*webrtcAPI, error) {
 
 	registry := &interceptor.Registry{}
 
-	// GCC: estima a banda por PC a partir do feedback TWCC do subscriber.
-	//
-	// O default do pion começa em 10 kbps, muito baixo para vídeo e capaz de
-	// deixar screen share pixelado/baixo-FPS por vários segundos. Também não
-	// usamos um segundo pacing interceptor: o SendSideBWE já possui seu próprio
-	// pacer, então encadear outro pacer aplicava limitação duas vezes.
-	estimatorFactory, err := cc.NewInterceptor(func() (cc.BandwidthEstimator, error) {
-		return gcc.NewSendSideBWE(
-			gcc.SendSideBWEInitialBitrate(4_000_000),
-			gcc.SendSideBWEMinBitrate(150_000),
-			gcc.SendSideBWEMaxBitrate(20_000_000),
-		)
-	})
-	if err != nil {
-		return nil, err
-	}
-	registry.Add(estimatorFactory)
+	// O primeiro registrado é o último a ver um pacote de saída: numera também o
+	// que o NACK retransmite.
+	links := &downlinks{}
+	registry.Add(links)
 
 	// Defaults: NACK (send+recv), RTCP reports, simulcast ext headers, stats
 	// e TWCC (header extension + feedback + sender).
 	if err := webrtc.RegisterDefaultInterceptors(mediaEngine, registry); err != nil {
-		return nil, err
-	}
-
-	// O GCC send-side precisa que cada RTP de saída carregue
-	// transport-wide sequence number.
-	if err := webrtc.ConfigureTWCCHeaderExtensionSender(mediaEngine, registry); err != nil {
 		return nil, err
 	}
 
@@ -146,6 +130,13 @@ func newSharedAPI(cfg *config.Config, m *Manager) (*webrtcAPI, error) {
 	// e encerrado em Manager.Shutdown. Porta 0 desliga (portas efêmeras).
 	// Porta em uso → erro no boot (falha clara, não ICE flaky em runtime).
 	var settingEngine webrtc.SettingEngine
+
+	// Sem RTX, uma retransmissão usa o mesmo SSRC e SSN do pacote original, e a
+	// proteção de replay do SRTP só a aceita dentro desta janela. O default do
+	// pion (64 pacotes) é menor que um RTT numa transmissão de tela em alta
+	// taxa: a perda era pedida por NACK, chegava e era descartada.
+	settingEngine.SetSRTPReplayProtectionWindow(srtpReplayWindow)
+
 	var iceMux ice.UDPMux
 	if cfg.VoiceICEUDPPort > 0 {
 		mux, err := ice.NewMultiUDPMuxFromPort(cfg.VoiceICEUDPPort)
@@ -164,6 +155,7 @@ func newSharedAPI(cfg *config.Config, m *Manager) (*webrtcAPI, error) {
 		),
 		videoCodec: videoCodec,
 		iceMux:     iceMux,
+		downlinks:  links,
 	}, nil
 }
 
