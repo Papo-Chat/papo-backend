@@ -143,7 +143,11 @@ type Peer struct {
 	// BUNDLE (locais e remotos).
 	routeCSRCNext uint32
 	routeCSRCUsed uint32
-	remoteSSRCs   map[uint32]struct{}
+	// M-lines do último offer cujos candidates ICE não servem para nada (ver
+	// redundantICELines).
+	redundantICE iceLines
+
+	remoteSSRCs map[uint32]struct{}
 
 	// fila de renegociação (D4): worker sequencial por PC
 	renegQueue chan func() error
@@ -489,6 +493,23 @@ func (p *Peer) handleAnswer(sdp string) error {
 		Type: webrtc.SDPTypeAnswer,
 		SDP:  sdp,
 	})
+}
+
+// noteOfferICE guarda as m-lines cujos candidates serão ignorados.
+func (p *Peer) noteOfferICE(redundant iceLines) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.redundantICE = redundant
+}
+
+// ignoresICE diz se o candidate é de uma m-line que não terá transporte próprio.
+func (p *Peer) ignoresICE(sdpMid string, sdpMLineIndex int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if sdpMid != "" {
+		return p.redundantICE.mids[sdpMid]
+	}
+	return p.redundantICE.indexes[sdpMLineIndex]
 }
 
 // addICECandidate entrega um candidate trickle de ICE do cliente à PC.

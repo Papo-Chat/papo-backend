@@ -178,6 +178,40 @@ func mediaMID(media *sdp.MediaDescription) string {
 	return ""
 }
 
+// iceLines identifica m-lines por mid e por posição: um candidate pode trazer só
+// um dos dois.
+type iceLines struct {
+	mids    map[string]bool
+	indexes map[int]bool
+}
+
+// redundantICELines retorna as m-lines do offer que usarão o transporte de
+// outra. Num grupo BUNDLE vale o da primeira, mas sem bundlePolicy max-bundle o
+// browser coleta candidates para cada m-line até receber o answer: mais de cem
+// num join comum, que esgotavam a cota e só dariam ao ICE pares sem resposta.
+func redundantICELines(sdpStr string) iceLines {
+	lines := iceLines{mids: make(map[string]bool), indexes: make(map[int]bool)}
+	var desc sdp.SessionDescription
+	if err := desc.UnmarshalString(normalizeSDP(sdpStr)); err != nil {
+		return lines
+	}
+	for _, attribute := range desc.Attributes {
+		group := strings.Fields(attribute.Value)
+		if attribute.Key != "group" || len(group) < 2 || group[0] != "BUNDLE" {
+			continue
+		}
+		for _, mid := range group[2:] {
+			lines.mids[mid] = true
+		}
+	}
+	for i, media := range desc.MediaDescriptions {
+		if lines.mids[mediaMID(media)] {
+			lines.indexes[i] = true
+		}
+	}
+	return lines
+}
+
 // parseMidRoles mapeia o mid de cada m-line do offer para o papel da track
 // (primeiro áudio = microfone / segundo áudio = áudio da tela / primeira vídeo
 // = câmera / segunda vídeo = screen share). Seção 5.6: determinístico, sem

@@ -112,7 +112,8 @@ type userLimiters struct {
 // Os candidates ICE têm uma cota própria: o cliente envia dezenas de uma vez a
 // cada offer (um por interface, protocolo e servidor STUN/TURN) e, na cota da
 // sinalização, essa rajada fazia recusar o mute e a saída que vinham depois. O
-// burst fica abaixo da fila de renegociação do peer (64).
+// burst padrão cabe na fila de renegociação do peer (64). VOICE_SIGNAL_RATE_*
+// maiores que estes valem também aqui, e então é a fila que limita a rajada.
 const (
 	iceCandidateRate  = 20
 	iceCandidateBurst = 60
@@ -217,8 +218,11 @@ func (m *Manager) limiterFor(userID string) *userLimiters {
 	l, ok := m.limiters[userID]
 	if !ok {
 		l = &userLimiters{
-			signal:    rate.NewLimiter(rate.Limit(m.cfg.VoiceSignalRateLimit), m.cfg.VoiceSignalRateBurst),
-			ice:       rate.NewLimiter(iceCandidateRate, iceCandidateBurst),
+			signal: rate.NewLimiter(rate.Limit(m.cfg.VoiceSignalRateLimit), m.cfg.VoiceSignalRateBurst),
+			ice: rate.NewLimiter(
+				rate.Limit(max(iceCandidateRate, m.cfg.VoiceSignalRateLimit)),
+				max(iceCandidateBurst, m.cfg.VoiceSignalRateBurst),
+			),
 			subscribe: rate.NewLimiter(rate.Limit(m.cfg.VoiceSubscribeRateLimit), m.cfg.VoiceSubscribeRateBurst),
 		}
 		m.limiters[userID] = l
@@ -430,6 +434,9 @@ func (m *Manager) ClientOffer(channelID, userID, clientID, sdp string) error {
 		return err
 	}
 
+	// Antes de enfileirar: os candidates chegam logo atrás do offer.
+	peer.noteOfferICE(redundantICELines(sdp))
+
 	cameraOn, screenOn := peer.mediaIntent()
 
 	return peer.enqueue(func() error {
@@ -460,15 +467,18 @@ func (m *Manager) ClientAnswer(channelID, userID, clientID, sdp string) error {
 
 // AddICECandidate entrega um candidate trickle de ICE do cliente.
 func (m *Manager) AddICECandidate(channelID, userID, clientID, candidate, sdpMid string, sdpMLineIndex int) error {
-	if !m.limiterFor(userID).ice.Allow() {
-		return ErrVoiceRateLimited
-	}
 	if err := validateCandidate(candidate); err != nil {
 		return err
 	}
 	_, peer, err := m.clientPeer(channelID, userID, clientID)
 	if err != nil {
 		return err
+	}
+	if peer.ignoresICE(sdpMid, sdpMLineIndex) {
+		return nil
+	}
+	if !m.limiterFor(userID).ice.Allow() {
+		return ErrVoiceRateLimited
 	}
 	return peer.enqueue(func() error {
 		return peer.addICECandidate(candidate, sdpMid, sdpMLineIndex)

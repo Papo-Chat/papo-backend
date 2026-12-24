@@ -255,3 +255,47 @@ func TestStaleAudioSyncKeepsTheNewMicrophone(t *testing.T) {
 	default:
 	}
 }
+
+// Sem bundlePolicy max-bundle o browser manda os candidates de todas as m-lines,
+// e só os da primeira servem: os outros não gastam a cota. Os que servem têm
+// limite, e a rajada permitida cabe na fila de renegociação.
+func TestOnlyUsefulCandidatesCount(t *testing.T) {
+	const candidate = "candidate:1 1 udp 2130706431 192.0.2.1 5000 typ host"
+	h := newVoiceTestHarness(t)
+	a := h.joinCurrent("user-a")
+	a.negotiate()
+	send := func(mid string, index int) error {
+		return h.m.AddICECandidate(h.channel, a.userID, a.clientID, candidate, mid, index)
+	}
+	for i := 0; i < 10*iceCandidateBurst; i++ {
+		if err := send("1", 1); err != nil {
+			t.Fatalf("candidate %d de uma m-line sem transporte próprio: %v", i, err)
+		}
+		if err := send("", 1); err != nil {
+			t.Fatalf("candidate %d sem mid: %v", i, err)
+		}
+	}
+
+	h.m.cfg.VoiceSignalRateLimit, h.m.cfg.VoiceSignalRateBurst = 10, 20
+	h.m.limiterMu.Lock()
+	delete(h.m.limiters, a.userID)
+	h.m.limiterMu.Unlock()
+	accepted := 0
+	for accepted < 2*iceCandidateBurst && send("0", 0) == nil {
+		accepted++
+	}
+	if accepted < iceCandidateBurst || accepted == 2*iceCandidateBurst {
+		t.Fatalf("%d candidates aceitos de uma vez, esperado cerca de %d", accepted, iceCandidateBurst)
+	}
+	if tokens := h.m.limiterFor(a.userID).ice.Tokens(); tokens >= 1 {
+		t.Fatalf("a recusa não veio da cota, que ainda tem %.0f", tokens)
+	}
+	if queue := cap(h.m.getRoom(h.channel).peer(a.userID).renegQueue); iceCandidateBurst >= queue {
+		t.Fatalf("a rajada de %d não cabe na fila de %d", iceCandidateBurst, queue)
+	}
+
+	h.m.cfg.VoiceSignalRateBurst = 200
+	if got := h.m.limiterFor("outro").ice.Burst(); got != 200 {
+		t.Fatalf("VOICE_SIGNAL_RATE_BURST=200 deixa a rajada de candidates em %d", got)
+	}
+}
