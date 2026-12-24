@@ -32,9 +32,10 @@ func validateSDP(sdpStr string, cfg *config.Config, checkCodec bool) error {
 	}
 
 	// Teto de m-lines: as m-lines do peer (áudio + vídeo + screen + áudio da
-	// tela, no máx. 4) + os slots pré-alocados (N vídeo + K áudio + S áudio de
-	// tela). Mais que isso é injeção de m-lines extras.
-	maxMlines := 4 + cfg.VoiceVideoSlots + cfg.VoiceAudioSlots + cfg.VoiceScreenAudioSlots
+	// tela, no máx. 4) + os slots que um cliente pode pedir (N vídeo + K áudio +
+	// S áudio de tela). Mais que isso é injeção de m-lines extras.
+	limit := maxReceiveSlots(cfg)
+	maxMlines := 4 + limit.Video + limit.Audio + limit.ScreenAudio
 	if len(desc.MediaDescriptions) > maxMlines {
 		return ErrVoiceInvalidSDP
 	}
@@ -56,6 +57,25 @@ func mediaPublishes(media *sdp.MediaDescription) bool {
 	}
 	// RFC: ausência de direction equivale a sendrecv.
 	return true
+}
+
+// receivingMIDs retorna os mids das m-lines em que o autor da SDP recebe.
+func receivingMIDs(sdpStr string) map[string]bool {
+	var desc sdp.SessionDescription
+	if err := desc.UnmarshalString(normalizeSDP(sdpStr)); err != nil {
+		return nil
+	}
+	receiving := make(map[string]bool)
+	for _, media := range desc.MediaDescriptions {
+		mid := mediaMID(media)
+		if mid == "" {
+			continue
+		}
+		_, sendOnly := media.Attribute("sendonly")
+		_, inactive := media.Attribute("inactive")
+		receiving[mid] = !sendOnly && !inactive
+	}
+	return receiving
 }
 
 // checkVideoCodec verifica se a m-line de vídeo do offer contém o codec da
@@ -176,6 +196,40 @@ func mediaMID(media *sdp.MediaDescription) string {
 	}
 
 	return ""
+}
+
+// iceLines identifica m-lines por mid e por posição: um candidate pode trazer só
+// um dos dois.
+type iceLines struct {
+	mids    map[string]bool
+	indexes map[int]bool
+}
+
+// redundantICELines retorna as m-lines do offer que usarão o transporte de
+// outra. Num grupo BUNDLE vale o da primeira, mas sem bundlePolicy max-bundle o
+// browser coleta candidates para cada m-line até receber o answer: mais de cem
+// num join comum, que esgotavam a cota e só dariam ao ICE pares sem resposta.
+func redundantICELines(sdpStr string) iceLines {
+	lines := iceLines{mids: make(map[string]bool), indexes: make(map[int]bool)}
+	var desc sdp.SessionDescription
+	if err := desc.UnmarshalString(normalizeSDP(sdpStr)); err != nil {
+		return lines
+	}
+	for _, attribute := range desc.Attributes {
+		group := strings.Fields(attribute.Value)
+		if attribute.Key != "group" || len(group) < 2 || group[0] != "BUNDLE" {
+			continue
+		}
+		for _, mid := range group[2:] {
+			lines.mids[mid] = true
+		}
+	}
+	for i, media := range desc.MediaDescriptions {
+		if lines.mids[mediaMID(media)] {
+			lines.indexes[i] = true
+		}
+	}
+	return lines
 }
 
 // parseMidRoles mapeia o mid de cada m-line do offer para o papel da track

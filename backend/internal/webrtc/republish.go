@@ -1,11 +1,5 @@
 package webrtc
 
-import (
-	"papo/internal/models"
-
-	"github.com/pion/webrtc/v4"
-)
-
 // Republicação no mesmo mid.
 //
 // Um cliente que desliga a câmera (ou a tela, ou o áudio da tela) mantendo a
@@ -14,10 +8,9 @@ import (
 // OnTrack, onIncomingTrack nunca anunciava a volta. Aqui a volta é anunciada
 // pelo primeiro pacote RTP novo lido da track, nunca só pela intenção:
 //
-//   - quando o kind para, o reader da track começa (se ainda não lia, por não
-//     ter tido assinante): o que a publicação anterior deixou no buffer do
-//     receiver é lido e descartado enquanto nada está armado, e a confirmação
-//     não depende de alguém assinar;
+//   - o reader da track lê desde que ela chega (ver Peer.fanoutFor): o que a
+//     publicação anterior ainda entrega é lido e descartado enquanto nada está
+//     armado, e a confirmação não depende de alguém assinar;
 //   - quando volta, o anúncio é armado com o sequence number mais novo já
 //     lido: só um pacote mais novo do que ele confirma, nunca um atrasado da
 //     publicação anterior;
@@ -66,37 +59,12 @@ func (p *Peer) bumpPublishEpoch(kind string) {
 	p.publishEpoch[kind]++
 }
 
-// drainStopped faz o reader da track de kind, que acabou de parar, ler o que
-// ficou no buffer e o que ainda chegar dela.
-func (p *Peer) drainStopped(kind string) {
-	p.mu.Lock()
-	track := p.retainedTrackLocked(kind)
-	p.mu.Unlock()
-	if f := p.fanoutFor(kind, track); f != nil {
-		f.start()
-	}
-}
-
-// retainedTrackLocked é a última track recebida para kind, ativa ou não. O
-// caller segura p.mu.
-func (p *Peer) retainedTrackLocked(kind string) *webrtc.TrackRemote {
-	switch kind {
-	case "video":
-		return p.videoTrack
-	case "screen":
-		return p.screenTrack
-	case "screen_audio":
-		return p.screenAudioTrack
-	}
-	return nil
-}
-
 // armRepublish anuncia kind como publicado de novo, e religa os slots que o
 // assinam, quando chegar RTP novo na track que ele já tinha.
 func (p *Peer) armRepublish(kind string) {
 	track := p.trackOfKind(kind)
 	if track == nil {
-		// Nenhum pacote chegou antes da parada: o OnTrack ainda vai disparar.
+		// Nenhum pacote chegou ainda: o OnTrack vai disparar e anunciar.
 		return
 	}
 	p.mu.Lock()
@@ -106,41 +74,7 @@ func (p *Peer) armRepublish(kind string) {
 	if f == nil {
 		return
 	}
-	f.confirmRepublish(func() {
-		state, current, changed := p.markRepublished(kind, epoch, track)
-		if !current {
-			return
-		}
-		if changed {
-			p.room.broadcastState(state)
-		}
-		p.room.rebindPublishedTrack(p, kind, track)
-	})
-}
-
-// markRepublished marca kind como publicado se a época ainda é epoch e track
-// ainda é a do kind, sob o mesmo lock que a parada usa: uma parada que chega
-// depois desmarca, e uma que chegou antes vence.
-func (p *Peer) markRepublished(kind string, epoch uint64, track *webrtc.TrackRemote) (models.VoiceState, bool, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.publishEpoch[kind] != epoch || p.trackOfKindLocked(kind) != track {
-		return models.VoiceState{}, false, false
-	}
-	var published *bool
-	switch kind {
-	case "video":
-		published = &p.cameraOn
-	case "screen":
-		published = &p.screenSharing
-	case "screen_audio":
-		published = &p.screenAudio
-	default:
-		return models.VoiceState{}, false, false
-	}
-	changed := !*published
-	*published = true
-	return p.stateLocked(), true, changed
+	f.confirmRepublish(func() { p.announceTrack(kind, epoch, track) })
 }
 
 // confirmRepublish arma fire para o primeiro pacote mais novo do que todos os

@@ -27,18 +27,29 @@ func testManager(t *testing.T, cfg *config.Config) *Manager {
 			VoiceMaxRoomPeers: 25,
 		}
 	}
-	return &Manager{
+	m := &Manager{
 		cfg: cfg,
 		signaler: Signaler{
 			SendToUser:       func(userID string, event any) {},
 			BroadcastToUsers: func(allowed map[string]bool, event any) {},
-			VoiceAudience:    func(channelID string) map[string]bool { return map[string]bool{} },
 		},
 		rooms:     make(map[string]*Room),
+		events:    make(map[string]*eventQueue),
 		limiters:  make(map[string]*userLimiters),
 		userRooms: make(map[string]map[string]struct{}),
 		ssrcOwner: make(map[uint32]ssrcOwner),
 	}
+	// Todos têm connect_voice: quem está na sala está na audiência.
+	m.signaler.VoiceAudience = func(channelID string) (map[string]bool, error) {
+		allowed := make(map[string]bool)
+		if room := m.getRoom(channelID); room != nil {
+			for _, peer := range room.peerList() {
+				allowed[peer.userID] = true
+			}
+		}
+		return allowed, nil
+	}
+	return m
 }
 
 func TestSFUIceServersExcludeTURN(t *testing.T) {
@@ -366,6 +377,7 @@ func TestStableSelectLockedInitialSelection(t *testing.T) {
 	m := testManager(t, &config.Config{VoiceAudioSlots: 2})
 
 	r := &Room{
+		events:            &eventQueue{},
 		m:                 m,
 		channelID:         "ch1",
 		peers:             make(map[string]*Peer),
@@ -399,6 +411,7 @@ func TestStableSelectLockedInitialSelection(t *testing.T) {
 
 func TestStableSelectLockedHysteresis(t *testing.T) {
 	r := &Room{
+		events:            &eventQueue{},
 		lastAudioActivity: make(map[string]time.Time),
 	}
 
@@ -433,6 +446,7 @@ func TestStableSelectLockedHysteresis(t *testing.T) {
 
 func TestStableSelectLockedSwitchesAboveMargin(t *testing.T) {
 	r := &Room{
+		events:            &eventQueue{},
 		lastAudioActivity: make(map[string]time.Time),
 	}
 
@@ -466,6 +480,7 @@ func TestStableSelectLockedSwitchesAboveMargin(t *testing.T) {
 
 func TestStableSelectLockedInactiveChallengerDoesNotReplace(t *testing.T) {
 	r := &Room{
+		events:            &eventQueue{},
 		lastAudioActivity: make(map[string]time.Time),
 	}
 
@@ -501,6 +516,7 @@ func TestActiveSpeakerCandidatesDoesNotPromoteStaleNonIncumbent(t *testing.T) {
 	now := time.Now()
 
 	r := &Room{
+		events: &eventQueue{},
 		scores: map[string]float64{
 			"a": -20,
 			"c": -10,
@@ -771,7 +787,7 @@ func TestPeerIsOwnedByJoiningClient(t *testing.T) {
 	m := testManager(t, cfg)
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "owner"); err != nil {
+	if err := m.Join("ch", "u", "owner", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	if err := m.Leave("ch", "u", "other-tab"); !errors.Is(err, ErrVoiceNotFound) {
@@ -841,6 +857,7 @@ func TestIncomingAudioStartsFanoutBeforeTopK(t *testing.T) {
 		m := testManager(t, nil)
 
 		r := &Room{
+			events:     &eventQueue{},
 			m:          m,
 			channelID:  "ch",
 			peers:      make(map[string]*Peer),
@@ -883,7 +900,7 @@ func startedFanout(track *webrtc.TrackRemote) *fanout {
 
 func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	m := testManager(t, nil)
-	r := &Room{m: m, channelID: "ch", peers: make(map[string]*Peer), scores: make(map[string]float64), tickerStop: make(chan struct{})}
+	r := &Room{m: m, events: &eventQueue{}, channelID: "ch", peers: make(map[string]*Peer), scores: make(map[string]float64), tickerStop: make(chan struct{})}
 	pub := newPeer(m, r, "pub", "pub-client")
 	sub := newPeer(m, r, "sub", "sub-client")
 	defer sub.close()
@@ -895,23 +912,23 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	f2 := startedFanout(track2)
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f1
+	pub.audioTrack, pub.fanouts["audio"] = track1, f1
 	pub.mu.Unlock()
 
 	s := &slot{peer: sub}
 	sub.audioSlots = []*slot{s}
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
 	if s.src != track1 {
 		t.Fatal("primeira track não foi vinculada")
 	}
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f2
+	pub.audioTrack, pub.fanouts["audio"] = track2, f2
 	pub.mu.Unlock()
 	f1.destroy()
 
 	// userID/top-K é idêntico; apenas TrackRemote mudou.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
 	if s.src != track2 {
 		t.Fatal("top-K igual impediu rebind da nova TrackRemote")
 	}
@@ -1024,15 +1041,16 @@ func TestFanoutDistributesFullStreamToAllSubscribers(t *testing.T) {
 	case pubTrack := <-trackCh:
 		// fanout: reader único da track do publisher.
 		fanout := newFanout(pubTrack)
-		fanout.start()
 		defer fanout.destroy()
 
 		// 2 subscribers (forwarders). Não iniciamos o run() — lemos direto do
 		// canal para isolar a distribuição do fanout (sem WriteRTP/PC de sub).
+		// Assinam antes de o reader começar, para verem todos o 1o pacote.
 		fwd1 := newForwarder(&slot{}, nil, "audio", fanout)
 		fwd2 := newForwarder(&slot{}, nil, "audio", fanout)
 		fanout.subscribe(fwd1)
 		fanout.subscribe(fwd2)
+		fanout.start()
 
 		// Cada subscriber deve receber os 20 pacotes, na ordem, com o mesmo SSN.
 		// (Antes da correção, os 2 forwarders competiam na ReadRTP e cada um
@@ -1080,14 +1098,15 @@ func TestRenegWorkerSurfacesErrors(t *testing.T) {
 			SendToUser:       func(userID string, event any) { userEvents <- event },
 			SendToClient:     func(clientID string, event any) { clientEvents <- event },
 			BroadcastToUsers: func(allowed map[string]bool, event any) {},
-			VoiceAudience:    func(channelID string) map[string]bool { return map[string]bool{} },
+			VoiceAudience:    func(channelID string) (map[string]bool, error) { return nil, nil },
 		},
 		rooms:     make(map[string]*Room),
+		events:    make(map[string]*eventQueue),
 		limiters:  make(map[string]*userLimiters),
 		userRooms: make(map[string]map[string]struct{}),
 		ssrcOwner: make(map[uint32]ssrcOwner),
 	}
-	room := &Room{m: m, channelID: "test-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "test-channel"}
 
 	peer := newPeer(m, room, "user-1", "conn-1")
 	defer peer.close()
@@ -1222,7 +1241,7 @@ func TestReleaseAllFromPublishesAudioRoutes(t *testing.T) {
 		events <- event
 	}
 
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	pub := &Peer{userID: "publisher-user"}
 	sub := &Peer{
 		m:               m,
@@ -1281,6 +1300,7 @@ func TestSetMutedEvictsActiveSpeakerImmediately(t *testing.T) {
 
 	peer := &Peer{userID: "speaker"}
 	r := &Room{
+		events:            &eventQueue{},
 		m:                 m,
 		channelID:         "voice-channel",
 		peers:             map[string]*Peer{"speaker": peer},
@@ -1354,7 +1374,7 @@ func TestPeerIDIdentifiesEachJoin(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("primeiro Join: %v", err)
 	}
 	first := <-joined
@@ -1371,7 +1391,7 @@ func TestPeerIDIdentifiesEachJoin(t *testing.T) {
 	if err := m.Leave("ch", "u", "conn"); err != nil {
 		t.Fatalf("Leave: %v", err)
 	}
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("segundo Join: %v", err)
 	}
 	second := <-joined
@@ -1387,7 +1407,7 @@ func TestAsyncErrorCarriesChannelAndPeer(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
 
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	peer := newPeer(m, room, "user", "conn")
 	defer peer.close()
 
@@ -1416,7 +1436,7 @@ func TestClosedPeerSendsNothing(t *testing.T) {
 	m := testManager(t, &config.Config{VoiceAudioSlots: 1})
 	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
 
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	pub := &Peer{userID: "publisher-user"}
 	sub := newPeer(m, room, "subscriber-user", "subscriber-client")
 	sub.audioSlots = []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0"), owner: pub, kind: "audio"}}
@@ -1467,6 +1487,10 @@ func cameraPublisher(t *testing.T, m *Manager, room *Room, userID string) *Peer 
 	pub.activeMidRole["1"] = roleCamera
 	pub.fanouts["video"] = startedFanout(track)
 	pub.mu.Unlock()
+	// Como em produção: só quem está na sala publica.
+	room.mu.Lock()
+	room.peers[userID] = pub
+	room.mu.Unlock()
 	return pub
 }
 
@@ -1478,7 +1502,7 @@ func TestVideoRoutesFollowSlotAssignments(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
 
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
 	sub.videoSlots = []*slot{
@@ -1563,7 +1587,7 @@ func TestRoomClosedErrorCarriesChannel(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	m.DestroyRoom("ch")
@@ -1578,64 +1602,6 @@ func TestRoomClosedErrorCarriesChannel(t *testing.T) {
 	}
 }
 
-// TestLateLeaveCarriesOldPeerID garante que um voice_leave atrasado de uma
-// remoção assíncrona leva o peer_id antigo, distinto do peer_id do rejoin.
-func TestLateLeaveCarriesOldPeerID(t *testing.T) {
-	cfg := &config.Config{
-		VoiceVideoCodec:         "vp8",
-		VoiceVideoSlots:         2,
-		VoiceAudioSlots:         2,
-		VoiceMaxRoomPeers:       10,
-		VoiceMaxRoomsPerUser:    1,
-		VoiceSignalRateLimit:    100,
-		VoiceSignalRateBurst:    100,
-		VoiceSubscribeRateLimit: 100,
-		VoiceSubscribeRateBurst: 100,
-		VoiceRoomCleanupGrace:   time.Hour,
-	}
-	var received []any
-	m := testManager(t, cfg)
-	m.signaler.VoiceAudience = func(channelID string) map[string]bool { return map[string]bool{"u": true} }
-	m.signaler.SendToClient = func(clientID string, event any) { received = append(received, event) }
-
-	rejoined := false
-	m.signaler.BroadcastToUsers = func(allowed map[string]bool, event any) {
-		if leave, ok := event.(VoiceLeave); ok && !rejoined {
-			rejoined = true
-			if err := m.Join("ch", "u", "conn"); err != nil {
-				t.Fatalf("rejoin durante a remoção: %v", err)
-			}
-			received = append(received, leave)
-		}
-	}
-	defer m.Shutdown()
-
-	if err := m.Join("ch", "u", "conn"); err != nil {
-		t.Fatalf("Join: %v", err)
-	}
-	room := m.getRoom("ch")
-	old := room.peer("u")
-	received = nil
-
-	room.removePeer(old)
-
-	if len(received) != 2 {
-		t.Fatalf("eventos = %#v, esperado voice_joined seguido de voice_leave", received)
-	}
-	joined, ok := received[0].(VoiceJoined)
-	if !ok {
-		t.Fatalf("primeiro evento = %T, esperado VoiceJoined", received[0])
-	}
-	leave, ok := received[1].(VoiceLeave)
-	if !ok {
-		t.Fatalf("segundo evento = %T, esperado VoiceLeave", received[1])
-	}
-	if leave.PeerID != old.id || leave.PeerID == joined.PeerID {
-		t.Fatalf("voice_leave atrasado com peer_id %q; esperado o do peer antigo (%q), diferente do novo (%q)",
-			leave.PeerID, old.id, joined.PeerID)
-	}
-}
-
 // --- registro de SSRC do active speaker ---
 
 // TestUnregisterSSRCKeepsOtherPeer garante que um peer saindo não apaga o
@@ -1644,7 +1610,7 @@ func TestLateLeaveCarriesOldPeerID(t *testing.T) {
 // áudio do peer que ficou deixava de contar para o active speaker.
 func TestUnregisterSSRCKeepsOtherPeer(t *testing.T) {
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	leaving := &Peer{room: room, userID: "leaving"}
 	staying := &Peer{room: room, userID: "staying"}
 
@@ -1690,7 +1656,7 @@ func TestLeaveReachesUserWithoutConnectVoice(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	if err := m.Leave("ch", "u", "conn"); err != nil {

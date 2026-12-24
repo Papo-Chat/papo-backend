@@ -50,6 +50,7 @@ type VoiceJoined struct {
 	VideoCodec     string              `json:"video_codec"`
 	Members        []models.VoiceState `json:"members"`
 	ActiveSpeakers []string            `json:"active_speakers"`
+	ReceiveSlots   ReceiveSlots        `json:"receive_slots"`
 }
 
 // VoiceAnswer é a resposta SDP a um voice_offer do cliente (unicast).
@@ -160,11 +161,16 @@ type VoiceAudioRoutes struct {
 // troca de track do mesmo publisher, permitindo ao cliente descartar pacotes
 // atrasados da atribuição anterior e pacotes antecipados da próxima antes de
 // decodificar.
+//
+// Paused diz que o servidor parou de mandar este vídeo a este participante
+// porque ele não cabe no link dele e atrasava a voz. O servidor tenta de novo
+// sozinho; a rota continua a mesma e a imagem volta com um keyframe.
 type VoiceVideoRoute struct {
 	TrackID    string `json:"track_id"`
 	UserID     string `json:"user_id"`
 	Kind       string `json:"kind"` // "video" (câmera) | "screen"
 	RTPRouteID uint32 `json:"rtp_route_id"`
+	Paused     bool   `json:"paused"`
 }
 
 // VoiceVideoRoutes é o snapshot completo das rotas de vídeo recebidas pela

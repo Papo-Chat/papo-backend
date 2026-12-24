@@ -3,6 +3,7 @@ package webrtc
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +40,8 @@ type slot struct {
 	kind  string // "video" | "screen" | "audio" | "screen_audio"
 	src   *webrtc.TrackRemote
 	fwd   *forwarder
+	// paused é o que as rotas já anunciaram; quem decide é o downlink.
+	paused bool
 
 	translator ssnTranslator
 }
@@ -61,18 +64,18 @@ func (s *slot) assignWithFanout(
 	s.owner = owner
 	s.kind = kind
 	s.src = track
+	s.paused = false
 	s.fwd = newForwarder(s, owner, kind, fanout)
+	if isVideoKind(kind) {
+		s.fwd.link.add(s.fwd, s.ssrc)
+	}
 
 	// Só o novo forwarder traduz pacotes daqui em diante. Um pacote do antigo
 	// que já foi traduzido ainda pode sair, mas leva o CSRC da época anterior.
 	s.translator.begin(s.fwd)
 
-	// Para vídeo/screen, o fanout é criado de forma lazy. Inscreva e inicie o
-	// forwarder ANTES de liberar o reader da TrackRemote; assim o keyframe
-	// inicial não pode ser consumido pelo SFU sem nenhum subscriber conectado.
 	fanout.subscribe(s.fwd)
 	s.fwd.start()
-	fanout.start()
 }
 
 // release para de forwardar (slot fica vazio — sem pacotes, D5). O
@@ -80,6 +83,7 @@ func (s *slot) assignWithFanout(
 // forma monótona (o caller segura peer.mu).
 func (s *slot) release() {
 	s.owner = nil
+	s.paused = false
 	if s.fwd != nil {
 		s.translator.end(s.fwd)
 		s.fwd.finish()
@@ -87,7 +91,9 @@ func (s *slot) release() {
 	}
 }
 
-// startRTCPFeedback consome feedback RTCP do receiver deste slot. Como o SFU
+// startRTCPFeedback consome feedback RTCP do receiver deste slot. Vale também
+// para os de áudio: o feedback TWCC, que mede o link inteiro, chega pelo SSRC de
+// qualquer um deles e só passa pelos interceptors se alguém o ler. Como o SFU
 // reescreve o stream para uma TrackLocal própria, PLI/NACK recebidos aqui não
 // chegam automaticamente ao publisher. Para vídeo/screen, convertemos feedback
 // de perda em PLI para a track de origem atual, permitindo recuperação de
@@ -121,15 +127,15 @@ func (s *slot) startRTCPFeedback() {
 
 			s.peer.mu.Lock()
 			owner := s.owner
-			src := s.src
-			kind := s.kind
+			fwd := s.fwd
 			s.peer.mu.Unlock()
 
-			if owner == nil || src == nil || !isVideoKind(kind) {
+			// Num vídeo pausado, o keyframe só custaria banda aos outros.
+			if owner == nil || fwd == nil || !isVideoKind(fwd.kind) || fwd.paused.Load() {
 				continue
 			}
 
-			owner.requestKeyframe(src)
+			owner.requestKeyframe(fwd.fanout)
 		}
 	}()
 }
@@ -144,6 +150,10 @@ type forwarder struct {
 	kind   string
 	fanout *fanout
 
+	// paused para o vídeo que não cabe no link do participante (downlink.go).
+	link   *downlink
+	paused atomic.Bool
+
 	// Identificador de época de atribuição (RFC 3550 CSRC, CC=1). Imutável
 	// durante a vida do forwarder para que escritas atrasadas retenham o CSRC
 	// antigo e nunca aloquem no hot path de escrita.
@@ -155,7 +165,9 @@ type forwarder struct {
 	once sync.Once
 
 	wasMuted          bool
-	waitingKeyframe   bool
+	waitingKeyframe   atomic.Bool
+	newestSeq         uint16 // pacote de vídeo mais novo que já passou por aqui
+	hasNewestSeq      bool
 	lastKeyframePLIAt time.Time
 	resyncNeeded      atomic.Bool
 }
@@ -169,6 +181,10 @@ func newForwarder(
 	bufferSize := audioForwarderBuffer
 	var routeID uint32
 	var routeCSRC []uint32
+	var link *downlink
+	if slot != nil && slot.peer != nil {
+		link = slot.peer.link
+	}
 	if isVideoKind(kind) {
 		bufferSize = videoForwarderBuffer
 		if slot != nil && slot.peer != nil {
@@ -179,17 +195,21 @@ func newForwarder(
 		}
 	}
 
-	return &forwarder{
-		routeID:         routeID,
-		routeCSRC:       routeCSRC,
-		slot:            slot,
-		owner:           owner,
-		kind:            kind,
-		fanout:          fanout,
-		ch:              make(chan *rtp.Packet, bufferSize),
-		done:            make(chan struct{}),
-		waitingKeyframe: isVideoKind(kind),
+	f := &forwarder{
+		routeID:   routeID,
+		routeCSRC: routeCSRC,
+		slot:      slot,
+		owner:     owner,
+		kind:      kind,
+		fanout:    fanout,
+		link:      link,
+		ch:        make(chan *rtp.Packet, bufferSize),
+		done:      make(chan struct{}),
+		// Quem ocupa o slot já pede o primeiro keyframe (sendPLIBurst).
+		lastKeyframePLIAt: time.Now(),
 	}
+	f.waitingKeyframe.Store(isVideoKind(kind))
+	return f
 }
 
 // writeRTP carimba o CSRC traduzido da época de atribuição nos pacotes de
@@ -216,6 +236,7 @@ func (f *forwarder) finish() {
 	f.once.Do(func() {
 		close(f.done)
 		f.fanout.unsubscribe(f)
+		f.link.remove(f)
 	})
 }
 
@@ -238,9 +259,20 @@ func (f *forwarder) run() {
 				// Houve overflow local antes do envio. Como o translator esconde
 				// o gap de SSN, continuar o frame produziria corrupção visual no
 				// decoder. Descartamos até um novo keyframe.
-				f.waitingKeyframe = true
+				f.waitingKeyframe.Store(true)
 				f.slot.translator.restart(f)
 				f.lastKeyframePLIAt = time.Time{}
+			}
+
+			// Um início de keyframe retransmitido não serve a quem espera um: o
+			// resto daquele frame já foi descartado.
+			late := isVideoKind(f.kind) && f.isLate(pkt.SequenceNumber)
+
+			if f.paused.Load() {
+				// Ao voltar, o downlink pede o keyframe; daqui, só se ele demorar.
+				f.waitingKeyframe.Store(true)
+				f.lastKeyframePLIAt = time.Now()
+				continue
 			}
 
 			// O mute vale só para o microfone. O áudio da tela ("screen_audio")
@@ -258,12 +290,12 @@ func (f *forwarder) run() {
 					f.slot.translator.restart(f)
 					f.wasMuted = false
 				}
-			} else if f.waitingKeyframe {
-				if !isVideoKeyframe(f.fanout.track, pkt) {
+			} else if f.waitingKeyframe.Load() {
+				if late || !isVideoKeyframe(f.fanout.track, pkt) {
 					now := time.Now()
 					if f.lastKeyframePLIAt.IsZero() || now.Sub(f.lastKeyframePLIAt) >= 500*time.Millisecond {
 						f.lastKeyframePLIAt = now
-						f.owner.requestKeyframe(f.fanout.track)
+						f.owner.requestKeyframe(f.fanout)
 					}
 					continue
 				}
@@ -271,7 +303,7 @@ func (f *forwarder) run() {
 				// O primeiro pacote encaminhado para este subscriber deve iniciar
 				// um frame decodificável. Isso evita tela cinza quando ele entra
 				// no meio de um GOP ou perde o keyframe inicial.
-				f.waitingKeyframe = false
+				f.waitingKeyframe.Store(false)
 				f.slot.translator.restart(f)
 			}
 
@@ -287,6 +319,17 @@ func (f *forwarder) run() {
 			}
 		}
 	}
+}
+
+// isLate diz se um pacote mais novo que seq já passou por este forwarder. Só
+// olha até onde o SRTP ainda aceita um pacote atrasado: mais longe que isso, a
+// numeração do publisher é que mudou.
+func (f *forwarder) isLate(seq uint16) bool {
+	if f.hasNewestSeq && f.newestSeq-seq < srtpReplayWindow {
+		return true
+	}
+	f.newestSeq, f.hasNewestSeq = seq, true
+	return false
 }
 
 // fanout é o ÚNICO reader de uma TrackRemote do publisher: lê cada pacote uma
@@ -310,6 +353,16 @@ type fanout struct {
 	// armado, se houver.
 	newestSeq atomic.Int32
 	republish atomic.Pointer[republishConfirmation]
+
+	// Pedidos de keyframe (ver requestKeyframe).
+	keyframeMu      sync.Mutex
+	keyframeAskedAt time.Time
+	keyframeQueued  bool
+
+	// Taxa da track. A janela em andamento é só do reader.
+	rate        atomic.Uint64 // float64, em bytes/s
+	windowBytes int
+	windowStart time.Time
 }
 
 func newFanout(track *webrtc.TrackRemote) *fanout {
@@ -322,10 +375,7 @@ func newFanout(track *webrtc.TrackRemote) *fanout {
 	return f
 }
 
-// start inicia o reader único da track uma única vez. Para áudio ele começa
-// imediatamente; para vídeo/screen apenas depois que o primeiro forwarder já
-// foi inscrito, evitando perder o keyframe inicial, ou quando a publicação
-// para (ver republish.go).
+// start inicia o reader único da track uma única vez (ver Peer.fanoutFor).
 func (f *fanout) start() {
 	f.startOnce.Do(func() {
 		go f.readLoop()
@@ -387,8 +437,89 @@ func (f *fanout) readLoop() {
 			return
 		}
 		f.noteRead(pkt.SequenceNumber)
+		f.measure(len(pkt.Payload)+rtpOverhead, time.Now())
 		f.distribute(pkt)
 	}
+}
+
+// needsKeyframe diz se algum participante ainda espera um keyframe da track.
+func (f *fanout) needsKeyframe() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for s := range f.subs {
+		if s.waitingKeyframe.Load() && !s.paused.Load() {
+			return true
+		}
+	}
+	return false
+}
+
+// keyframeSpacing é o menor intervalo entre dois pedidos de keyframe da mesma
+// track. O encoder do Chromium também não faz dois em menos tempo que isso.
+const keyframeSpacing = 300 * time.Millisecond
+
+// requestKeyframe pede um keyframe ao publisher. Todos os espectadores pedem para
+// a mesma track, e cada keyframe vai inteiro para todos: os pedidos seguidos viram
+// um só, no fim do intervalo. Ele não pode ser descartado, porque quem pediu pode
+// ter perdido justamente o keyframe que acabou de sair.
+func (f *fanout) requestKeyframe(pc *webrtc.PeerConnection) {
+	if f == nil || f.track == nil || pc == nil {
+		return
+	}
+	f.keyframeMu.Lock()
+	defer f.keyframeMu.Unlock()
+	if f.keyframeQueued {
+		return
+	}
+	wait := keyframeSpacing - time.Since(f.keyframeAskedAt)
+	if wait <= 0 {
+		f.sendPLILocked(pc)
+		return
+	}
+	f.keyframeQueued = true
+	time.AfterFunc(wait, func() {
+		f.keyframeMu.Lock()
+		defer f.keyframeMu.Unlock()
+		f.keyframeQueued = false
+		select {
+		case <-f.done:
+		default:
+			f.sendPLILocked(pc)
+		}
+	})
+}
+
+// sendPLILocked manda o pedido (D7), para o SSRC da track. O caller segura
+// f.keyframeMu.
+func (f *fanout) sendPLILocked(pc *webrtc.PeerConnection) {
+	f.keyframeAskedAt = time.Now()
+	_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(f.track.SSRC())}})
+}
+
+// measure atualiza a taxa da track a cada segundo. A média com as anteriores
+// amortece os keyframes que cada novo espectador provoca.
+func (f *fanout) measure(size int, now time.Time) {
+	if f.windowStart.IsZero() {
+		f.windowStart = now
+	}
+	if elapsed := now.Sub(f.windowStart); elapsed >= time.Second {
+		rate := float64(f.windowBytes) / elapsed.Seconds()
+		if previous := math.Float64frombits(f.rate.Load()); previous > 0 {
+			rate = (rate + 3*previous) / 4
+		}
+		f.rate.Store(math.Float64bits(rate))
+		f.windowStart, f.windowBytes = now, 0
+	}
+	f.windowBytes += size
+}
+
+// bytesPerSecond é a taxa da track, com os cabeçalhos. Infinita enquanto não
+// foi medida: um vídeo desconhecido não cabe em lugar nenhum.
+func (f *fanout) bytesPerSecond() float64 {
+	if rate := math.Float64frombits(f.rate.Load()); rate > 0 {
+		return rate
+	}
+	return math.Inf(1)
 }
 
 // distribute replica o pacote aos forwarders ativos sem alocar uma slice de
@@ -435,7 +566,8 @@ func (f *fanout) distribute(pkt *rtp.Packet) {
 // cloneRTPPacket precisa copiar apenas a struct/header, porque cada forwarder
 // altera SequenceNumber. O payload é imutável neste SFU e TrackLocalStaticRTP
 // copia a struct antes de ajustar SSRC/PT, portanto compartilhar []byte evita
-// uma alocação grande por pacote por subscriber.
+// uma alocação grande por pacote por subscriber. As extensões também são
+// divididas: quem grava nelas (downlink) copia antes.
 func cloneRTPPacket(pkt *rtp.Packet) *rtp.Packet {
 	c := *pkt
 	return &c
@@ -524,6 +656,11 @@ func isH264RandomAccessPacket(payload []byte) bool {
 // Cada slot aceita pacotes apenas do forwarder atual (begin/end), acompanha o
 // maior SSN escrito (não o último, evitando regressão com pacotes fora de
 // ordem) e descarta pacotes anteriores à fronteira atual (base/guarding).
+//
+// O timestamp RTP também é remapeado quando a origem muda. Cada publisher
+// começa o seu num valor aleatório: sem isso, metade das trocas faria o stream
+// voltar no tempo, e o browser descarta todos os frames de um VP8 cujo
+// timestamp e PictureID voltaram, keyframes inclusive (vídeo preto).
 type ssnTranslator struct {
 	mu         sync.Mutex
 	current    *forwarder
@@ -536,6 +673,30 @@ type ssnTranslator struct {
 	// Enquanto guarding vale, pacotes que cairiam antes dele são descartados.
 	base     uint16
 	guarding bool
+
+	// Timestamp: tsOffset vale para toda a ocupação do slot; lastTS é o maior
+	// já escrito e lastAt o momento em que foi.
+	newSource bool
+	tsOffset  uint32
+	lastTS    uint32
+	lastAt    time.Time
+}
+
+// Limites do intervalo entre dois ocupantes de um slot, em tempo de mídia. O
+// máximo mantém o salto longe de 2^31 (6,6 h a 90 kHz), quando a comparação
+// circular o leria como uma volta no tempo.
+const (
+	minSourceGap = 20 * time.Millisecond
+	maxSourceGap = time.Hour
+)
+
+// rtpClockRate é o clock do timestamp RTP: 90 kHz em todos os codecs de vídeo
+// aceitos, 48 kHz no Opus.
+func rtpClockRate(kind string) int64 {
+	if isVideoKind(kind) {
+		return 90000
+	}
+	return 48000
 }
 
 // translatorGuardWindow limita por quantos SSNs depois da fronteira a checagem
@@ -558,6 +719,7 @@ func (t *ssnTranslator) begin(fwd *forwarder) {
 	defer t.mu.Unlock()
 	t.current = fwd
 	t.resync = true
+	t.newSource = true
 }
 
 // end tira fwd do slot (slot liberado). Depois disso nenhum forwarder
@@ -582,7 +744,7 @@ func (t *ssnTranslator) restart(fwd *forwarder) {
 	}
 }
 
-// forward traduz o SSN de pkt se fwd ainda for o forwarder do slot e diz se
+// forward traduz o SSN e o timestamp de pkt se fwd ainda for o forwarder do slot e diz se
 // o pacote deve ser escrito, descartado (anterior à fronteira atual) ou se o
 // forwarder foi substituído e deve parar.
 func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
@@ -615,9 +777,25 @@ func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
 		}
 	}
 
+	now := time.Now()
+	if t.newSource {
+		t.newSource = false
+		t.tsOffset = 0
+		if t.hasWritten {
+			gap := min(max(now.Sub(t.lastAt), minSourceGap), maxSourceGap)
+			ticks := gap.Milliseconds() * rtpClockRate(fwd.kind) / 1000
+			t.tsOffset = t.lastTS + uint32(ticks) - pkt.Header.Timestamp
+		}
+	}
+
 	pkt.Header.SequenceNumber = translated
+	pkt.Header.Timestamp += t.tsOffset
 	if !t.hasWritten || int16(translated-t.lastSSN) > 0 {
 		t.lastSSN = translated
+	}
+	if !t.hasWritten || int32(pkt.Header.Timestamp-t.lastTS) > 0 {
+		t.lastTS = pkt.Header.Timestamp
+		t.lastAt = now
 	}
 	t.hasWritten = true
 	return forwardWrite

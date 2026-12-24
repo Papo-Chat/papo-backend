@@ -51,17 +51,23 @@ type Room struct {
 	// Último momento em que o usuário teve áudio significativo.
 	lastAudioActivity map[string]time.Time
 
+	// Numera os cálculos de roteamento de áudio (ver audioSyncsLocked).
+	audioRevision uint64
+
+	events *eventQueue // o que os leitores do canal ainda vão receber
+
 	tickerStop chan struct{}
 	cleanup    *time.Timer
 }
 
-func newRoom(m *Manager, channelID string) *Room {
+func newRoom(m *Manager, channelID string, events *eventQueue) *Room {
 	r := &Room{
 		m:                 m,
 		channelID:         channelID,
 		peers:             make(map[string]*Peer),
 		scores:            make(map[string]float64),
 		lastAudioActivity: make(map[string]time.Time),
+		events:            events,
 		tickerStop:        make(chan struct{}),
 	}
 	go r.ticker()
@@ -78,6 +84,7 @@ type audioPeerView struct {
 	muted   bool
 	track   *webrtc.TrackRemote
 	current []string
+	slots   int // quantos microfones ele recebe ao mesmo tempo
 }
 
 func (r *Room) stableSelectLocked(
@@ -214,13 +221,14 @@ func (r *Room) audioViewsLocked() map[string]audioPeerView {
 			continue
 		}
 
-		muted, track, current := p.audioRoutingSnapshot()
+		muted, track, current, slots := p.audioRoutingSnapshot()
 
 		views[id] = audioPeerView{
 			peer:    p,
 			muted:   muted,
 			track:   track,
 			current: current,
+			slots:   slots,
 		}
 	}
 
@@ -334,32 +342,7 @@ func (r *Room) tick() {
 		r.m.cfg.VoiceAudioSlots,
 	)
 
-	type syncPair struct {
-		peer   *Peer
-		set    []string
-		owners []*Peer
-		tracks []*webrtc.TrackRemote
-	}
-
-	syncs := make([]syncPair, 0, len(views))
-
-	for id, view := range views {
-		set := r.audioSetLocked(
-			id,
-			view.current,
-			now,
-			views,
-		)
-
-		owners, tracks := resolveAudioFromViews(set, views)
-
-		syncs = append(syncs, syncPair{
-			peer:   view.peer,
-			set:    set,
-			owners: owners,
-			tracks: tracks,
-		})
-	}
+	syncs := r.audioSyncsLocked(views, now)
 
 	topKChanged := !sameStringSlice(roomTopK, r.lastTopK)
 
@@ -381,15 +364,64 @@ func (r *Room) tick() {
 	r.mu.Unlock()
 
 	for _, s := range syncs {
-		s.peer.setAudioSet(s.set, s.owners, s.tracks)
+		s.apply()
+	}
+	for _, view := range views {
+		view.peer.measuredLink().tick(now)
 	}
 
 	if topKChanged {
-		r.m.broadcastVoice(r.channelID, ActiveSpeakerUpdate{
-			Type:      EventTypeActiveSpeakerUpdate,
-			ChannelID: r.channelID,
-			UserIDs:   roomTopK,
+		r.broadcastSpeakers()
+	}
+}
+
+// audioSync é o áudio que um subscriber deve receber.
+type audioSync struct {
+	peer     *Peer
+	revision uint64
+	set      []string
+	owners   []*Peer
+	tracks   []*webrtc.TrackRemote
+}
+
+func (s audioSync) apply() {
+	s.peer.setAudioSet(s.revision, s.set, s.owners, s.tracks)
+}
+
+// audioSyncsLocked calcula o áudio de cada subscriber (excluindo ele mesmo). O
+// resultado é aplicado sem r.mu, e dois cálculos podem ser aplicados fora de
+// ordem: a revisão deixa valer o mais novo. O caller segura r.mu.
+func (r *Room) audioSyncsLocked(views map[string]audioPeerView, now time.Time) []audioSync {
+	r.audioRevision++
+	syncs := make([]audioSync, 0, len(views))
+	for id, view := range views {
+		set := r.audioSetLocked(id, view.current, view.slots, now, views)
+		owners, tracks := resolveAudioFromViews(set, views)
+		syncs = append(syncs, audioSync{
+			peer:     view.peer,
+			revision: r.audioRevision,
+			set:      set,
+			owners:   owners,
+			tracks:   tracks,
 		})
+	}
+	return syncs
+}
+
+// syncAudio roteia o áudio na hora, sem esperar o próximo tick: quem desmuta,
+// começa a enviar o microfone ou acaba de receber os slots perderia até um
+// segundo de voz.
+func (r *Room) syncAudio() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	syncs := r.audioSyncsLocked(r.audioViewsLocked(), time.Now())
+	r.mu.Unlock()
+
+	for _, s := range syncs {
+		s.apply()
 	}
 }
 
@@ -406,11 +438,10 @@ func (r *Room) tick() {
 func (r *Room) audioSetLocked(
 	excludeID string,
 	current []string,
+	k int,
 	now time.Time,
 	views map[string]audioPeerView,
 ) []string {
-	k := r.m.cfg.VoiceAudioSlots
-
 	candidates := make([]scoredCandidate, 0, len(views))
 
 	for id, view := range views {
@@ -486,7 +517,7 @@ func (r *Room) rebindPublishedTrack(pub *Peer, kind string, track *webrtc.TrackR
 // addPeer adiciona o usuário à sala (cria o peer sem PC — a PeerConnection
 // só existe após o voice_offer). Enforce de VOICE_MAX_ROOM_PEERS. clientID é a
 // conexão que pediu o join (o voice_joined vai só para ela).
-func (r *Room) addPeer(userID, clientID string) error {
+func (r *Room) addPeer(userID, clientID string, want ReceiveSlotsRequest) error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -502,32 +533,16 @@ func (r *Room) addPeer(userID, clientID string) error {
 	}
 
 	peer := newPeer(r.m, r, userID, clientID)
+	peer.receiveSlots = grantReceiveSlots(r.m.cfg, want)
 	r.peers[userID] = peer
+	// Estado inicial ao late joiner (unicast à conexão que pediu o join) +
+	// notifica os demais leitores.
+	r.sendJoined(peer, clientID)
+	r.broadcastStateLocked(peer)
+	r.checkAccess(peer)
 	r.mu.Unlock()
 
 	r.cancelCleanup()
-
-	// Estado inicial ao late joiner (unicast à conexão que pediu o join) +
-	// notifica os demais leitores.
-	members := r.members()
-	if r.m.signaler.SendToClient != nil {
-		r.m.signaler.SendToClient(clientID, VoiceJoined{
-			Type:           EventTypeVoiceJoined,
-			ChannelID:      r.channelID,
-			PeerID:         peer.id,
-			VideoCodec:     r.m.cfg.VoiceVideoCodec,
-			Members:        members,
-			ActiveSpeakers: r.currentTopK(),
-		})
-	}
-	r.m.broadcastVoice(r.channelID, VoiceStateUpdate{
-		Type:          EventTypeVoiceStateUpdate,
-		ChannelID:     r.channelID,
-		UserID:        userID,
-		Muted:         true,
-		CameraOn:      false,
-		ScreenSharing: false,
-	})
 	return nil
 }
 
@@ -551,79 +566,29 @@ func (r *Room) removePeer(peer *Peer) {
 	delete(r.peers, peer.userID)
 	delete(r.scores, peer.userID)
 	delete(r.lastAudioActivity, peer.userID)
-	if len(r.peers) == 0 {
-		r.scheduleCleanupLocked()
-	}
-	now := time.Now()
-	views := r.audioViewsLocked()
-
-	type syncPair struct {
-		peer   *Peer
-		set    []string
-		owners []*Peer
-		tracks []*webrtc.TrackRemote
-	}
-
-	syncs := make([]syncPair, 0, len(views))
-
-	for id, view := range views {
-		set := r.audioSetLocked(
-			id,
-			view.current,
-			now,
-			views,
-		)
-
-		owners, tracks := resolveAudioFromViews(set, views)
-
-		syncs = append(syncs, syncPair{
-			peer:   view.peer,
-			set:    set,
-			owners: owners,
-			tracks: tracks,
-		})
-	}
-	r.mu.Unlock()
 
 	// Limpa o tracking de salas do usuário (VOICE_MAX_ROOMS_PER_USER). É aqui
 	// — e não nos callers (Leave/UserOffline) — porque removePeer é o único
 	// ponto por onde um peer sai da sala (saída explícita, WS offline, falha
 	// de ICE/PC). Sem isso, uma falha de PC deixa entry stale em userRooms e
-	// o usuário não consegue reentrar (ErrVoiceAlreadyInRoom).
+	// o usuário não consegue reentrar (ErrVoiceAlreadyInRoom). Vem antes do
+	// voice_leave, que é a deixa do cliente para entrar de novo.
 	r.m.trackUserRoom(peer.userID, r.channelID, false)
+	r.broadcastLeave(peer)
+
+	if len(r.peers) == 0 {
+		r.scheduleCleanupLocked()
+	}
+	syncs := r.audioSyncsLocked(r.audioViewsLocked(), time.Now())
+	r.mu.Unlock()
 
 	// Libera os slots de vídeo que o peer publicava nos demais subscribers e
 	// resincroniza o áudio (o top-K já não inclui o peer que saiu).
 	for _, s := range syncs {
 		s.peer.releaseAllFrom(peer)
-		s.peer.setAudioSet(s.set, s.owners, s.tracks)
+		s.apply()
 	}
-	ownerClient := peer.ownerClientID()
 	peer.close()
-
-	r.broadcastLeave(r.m.audience(r.channelID), peer, ownerClient)
-}
-
-// broadcastLeave distribui o voice_leave do peer à audiência do canal e
-// garante que ele chegue também à conexão que estava na call (ownerClient).
-//
-// A audiência é quem tem connect_voice agora. Se o usuário perdeu essa
-// permissão durante a call e então sai (ou é removido), ele não está nela e
-// nunca recebia o próprio voice_leave: o cliente ficava esperando a
-// confirmação da saída até desistir por timeout. A conexão dona recebe o
-// evento em unicast nesse caso; quem continua na audiência recebe pelo
-// broadcast, sem duplicar.
-func (r *Room) broadcastLeave(allowed map[string]bool, peer *Peer, ownerClient string) {
-	leave := VoiceLeave{
-		Type:      EventTypeVoiceLeave,
-		ChannelID: r.channelID,
-		UserID:    peer.userID,
-		PeerID:    peer.id,
-	}
-	r.m.broadcastTo(allowed, leave)
-	if !allowed[peer.userID] && ownerClient != "" && r.m.signaler.SendToClient != nil {
-		r.m.signaler.SendToClient(ownerClient, leave)
-	}
 }
 
 func (r *Room) releasePublishedKind(pub *Peer, kind string) {
@@ -656,6 +621,17 @@ func (r *Room) peer(userID string) *Peer {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.peers[userID]
+}
+
+// peerList retorna quem está na sala agora.
+func (r *Room) peerList() []*Peer {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	peers := make([]*Peer, 0, len(r.peers))
+	for _, p := range r.peers {
+		peers = append(peers, p)
+	}
+	return peers
 }
 
 // peerCount retorna a quantidade de peers na sala.
@@ -706,12 +682,12 @@ func (r *Room) setMuted(userID string, muted bool) {
 		return
 	}
 
-	state := peer.updateState(&muted, nil, nil)
+	r.changeState(peer, func() bool {
+		peer.muted = muted
+		return true
+	})
 
-	var (
-		activeSpeakersChanged bool
-		activeSpeakers        []string
-	)
+	activeSpeakersChanged := false
 
 	if muted {
 		r.mu.Lock()
@@ -731,21 +707,16 @@ func (r *Room) setMuted(userID string, muted bool) {
 
 			if activeSpeakersChanged {
 				r.lastTopK = next
-				activeSpeakers = append([]string{}, next...)
 			}
 		}
 
 		r.mu.Unlock()
+	} else {
+		r.syncAudio()
 	}
 
-	r.broadcastState(state)
-
 	if activeSpeakersChanged {
-		r.m.broadcastVoice(r.channelID, ActiveSpeakerUpdate{
-			Type:      EventTypeActiveSpeakerUpdate,
-			ChannelID: r.channelID,
-			UserIDs:   activeSpeakers,
-		})
+		r.broadcastSpeakers()
 	}
 }
 
@@ -774,39 +745,7 @@ func (r *Room) setPublishedKind(peer *Peer, kind string, on bool) {
 		return
 	}
 
-	var (
-		state   models.VoiceState
-		changed bool
-	)
-
-	switch kind {
-	case "video":
-		state, changed = peer.updatePublishedMedia(&on, nil, nil)
-	case "screen":
-		state, changed = peer.updatePublishedMedia(nil, &on, nil)
-	case "screen_audio":
-		state, changed = peer.updatePublishedMedia(nil, nil, &on)
-	default:
-		return
-	}
-
-	if changed {
-		r.broadcastState(state)
-	}
-}
-
-// broadcastState distribui o estado de voz de um usuário aos leitores do
-// canal de voz.
-func (r *Room) broadcastState(state models.VoiceState) {
-	r.m.broadcastVoice(r.channelID, VoiceStateUpdate{
-		Type:          EventTypeVoiceStateUpdate,
-		ChannelID:     r.channelID,
-		UserID:        state.UserID,
-		Muted:         state.Muted,
-		CameraOn:      state.CameraOn,
-		ScreenSharing: state.ScreenSharing,
-		ScreenAudio:   state.ScreenAudio,
-	})
+	r.changeState(peer, func() bool { return peer.setPublishedLocked(kind, on) })
 }
 
 // destroy encerra a sala (fecha as PCs, para o ticker e o grace period) sem
@@ -857,19 +796,10 @@ func (r *Room) destroyWithClosedNotice() {
 	r.peers = make(map[string]*Peer)
 	r.mu.Unlock()
 
-	allowed := r.m.audience(r.channelID)
 	for _, p := range peers {
-		// Vai a todas as conexões do usuário, então leva o canal: sem ele, um
-		// cliente em call em outro canal não sabia se o aviso era da call dele.
-		r.m.signaler.SendToUser(p.userID, VoiceError{
-			Type:      "error",
-			Message:   "sala de voz encerrada",
-			Code:      CodeVoiceRoomClosed,
-			ChannelID: r.channelID,
-		})
-		ownerClient := p.ownerClientID()
-		r.broadcastLeave(allowed, p, ownerClient)
 		r.m.trackUserRoom(p.userID, r.channelID, false)
+		r.notifyClosed(p.userID)
+		r.broadcastLeave(p)
 		p.close()
 	}
 }

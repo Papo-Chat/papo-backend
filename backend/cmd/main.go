@@ -91,15 +91,16 @@ func main() {
 	voiceMgr := webrtc.NewManager(cfg, webrtc.Signaler{
 		SendToUser:       hub.SendToUser,
 		SendToClient:     hub.SendToClient,
+		ClientAnswers:    hub.ClientAnswers,
 		BroadcastToUsers: func(allowed map[string]bool, event any) { hub.BroadcastToUsers(event, allowed) },
-		VoiceAudience: func(channelID string) map[string]bool {
+		VoiceAudience: func(channelID string) (map[string]bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			allowed, err := services.VoiceConnectors(ctx, channelID, hub.OnlineUserIDs())
-			if err != nil {
-				return map[string]bool{}
+			if errors.Is(err, services.ErrChannelNotFound) || errors.Is(err, services.ErrInvalidChannelType) {
+				return nil, nil
 			}
-			return allowed
+			return allowed, err
 		},
 	})
 	// Última conexão do usuário caiu: remove o peer das salas de voz.

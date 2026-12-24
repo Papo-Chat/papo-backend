@@ -58,21 +58,24 @@ type Config struct {
 	// Voz/câmera (SFU embutido, WEBRTC_PAPO.md). STUN/TURN vazios por padrão:
 	// em LAN o ICE resolve direto; TURN (com TURN_SECRET) é requisito para
 	// exposição na internet.
-	STUNURLs                []string
-	TURNURLs                []string
-	TURNSecret              string
-	TURNTTL                 time.Duration
-	VoiceVideoCodec         string
-	VoiceVideoSlots         int
-	VoiceAudioSlots         int
-	VoiceScreenAudioSlots   int // slots de áudio de transmissão por subscriber (0 desliga)
-	VoiceMaxRoomPeers       int
-	VoiceMaxRoomsPerUser    int
-	VoiceRoomCleanupGrace   time.Duration
-	VoiceSignalRateLimit    int
-	VoiceSignalRateBurst    int
-	VoiceSubscribeRateLimit int
-	VoiceSubscribeRateBurst int
+	STUNURLs                 []string
+	TURNURLs                 []string
+	TURNSecret               string
+	TURNTTL                  time.Duration
+	VoiceVideoCodec          string
+	VoiceVideoSlots          int
+	VoiceAudioSlots          int
+	VoiceScreenAudioSlots    int // slots de áudio de transmissão por subscriber (0 desliga)
+	VoiceMaxVideoSlots       int // máximo que um cliente pode pedir no voice_join
+	VoiceMaxAudioSlots       int
+	VoiceMaxScreenAudioSlots int
+	VoiceMaxRoomPeers        int
+	VoiceMaxRoomsPerUser     int
+	VoiceRoomCleanupGrace    time.Duration
+	VoiceSignalRateLimit     int
+	VoiceSignalRateBurst     int
+	VoiceSubscribeRateLimit  int
+	VoiceSubscribeRateBurst  int
 	// VoiceICEUDPPort é a porta UDP única do ICEUDPMux: todas as
 	// PeerConnections compartilham a mesma porta (multiplexado por ufrag), o
 	// que torna o firewall/deploy previsível (uma porta, não uma faixa).
@@ -175,21 +178,24 @@ func LoadConfig() *Config {
 
 		LogDuration: time.Duration(getEnvInt("LOG_DURATION", 90)) * 24 * time.Hour,
 
-		STUNURLs:                getEnvList("STUN_URLS", []string{}),
-		TURNURLs:                getEnvList("TURN_URLS", []string{}),
-		TURNSecret:              getEnv("TURN_SECRET", ""),
-		TURNTTL:                 time.Duration(getEnvInt("TURN_TTL_SECONDS", 3600)) * time.Second,
-		VoiceVideoCodec:         getEnv("VOICE_VIDEO_CODEC", "vp8"),
-		VoiceVideoSlots:         getEnvInt("VOICE_VIDEO_SLOTS", 6),
-		VoiceAudioSlots:         getEnvInt("VOICE_AUDIO_SLOTS", 8),
-		VoiceScreenAudioSlots:   getEnvNonNegativeInt("VOICE_SCREEN_AUDIO_SLOTS", 2),
-		VoiceMaxRoomPeers:       getEnvInt("VOICE_MAX_ROOM_PEERS", 25),
-		VoiceMaxRoomsPerUser:    getEnvInt("VOICE_MAX_ROOMS_PER_USER", 1),
-		VoiceRoomCleanupGrace:   time.Duration(getEnvInt("VOICE_ROOM_CLEANUP_GRACE", 30)) * time.Second,
-		VoiceSignalRateLimit:    getEnvInt("VOICE_SIGNAL_RATE_LIMIT", 10),
-		VoiceSignalRateBurst:    getEnvInt("VOICE_SIGNAL_RATE_BURST", 20),
-		VoiceSubscribeRateLimit: getEnvInt("VOICE_SUBSCRIBE_RATE_LIMIT", 5),
-		VoiceSubscribeRateBurst: getEnvInt("VOICE_SUBSCRIBE_RATE_BURST", 10),
+		STUNURLs:                 getEnvList("STUN_URLS", []string{}),
+		TURNURLs:                 getEnvList("TURN_URLS", []string{}),
+		TURNSecret:               getEnv("TURN_SECRET", ""),
+		TURNTTL:                  time.Duration(getEnvInt("TURN_TTL_SECONDS", 3600)) * time.Second,
+		VoiceVideoCodec:          getEnv("VOICE_VIDEO_CODEC", "vp8"),
+		VoiceVideoSlots:          getEnvInt("VOICE_VIDEO_SLOTS", 6),
+		VoiceAudioSlots:          getEnvInt("VOICE_AUDIO_SLOTS", 8),
+		VoiceScreenAudioSlots:    getEnvNonNegativeInt("VOICE_SCREEN_AUDIO_SLOTS", 2),
+		VoiceMaxVideoSlots:       getEnvNonNegativeInt("VOICE_MAX_VIDEO_SLOTS", 0),
+		VoiceMaxAudioSlots:       getEnvNonNegativeInt("VOICE_MAX_AUDIO_SLOTS", 0),
+		VoiceMaxScreenAudioSlots: getEnvNonNegativeInt("VOICE_MAX_SCREEN_AUDIO_SLOTS", 0),
+		VoiceMaxRoomPeers:        getEnvInt("VOICE_MAX_ROOM_PEERS", 25),
+		VoiceMaxRoomsPerUser:     getEnvInt("VOICE_MAX_ROOMS_PER_USER", 1),
+		VoiceRoomCleanupGrace:    time.Duration(getEnvInt("VOICE_ROOM_CLEANUP_GRACE", 30)) * time.Second,
+		VoiceSignalRateLimit:     getEnvInt("VOICE_SIGNAL_RATE_LIMIT", 10),
+		VoiceSignalRateBurst:     getEnvInt("VOICE_SIGNAL_RATE_BURST", 20),
+		VoiceSubscribeRateLimit:  getEnvInt("VOICE_SUBSCRIBE_RATE_LIMIT", 5),
+		VoiceSubscribeRateBurst:  getEnvInt("VOICE_SUBSCRIBE_RATE_BURST", 10),
 		// 50000: porta fixa por padrão (deploy previsível). 0 desliga o mux.
 		VoiceICEUDPPort: getEnvNonNegativeInt("VOICE_ICE_UDP_PORT", 50000),
 

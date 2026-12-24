@@ -11,7 +11,6 @@ import (
 	"papo/internal/models"
 
 	"github.com/google/uuid"
-	"github.com/pion/rtcp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 )
@@ -63,6 +62,7 @@ type Peer struct {
 	mu     sync.Mutex
 	pc     *webrtc.PeerConnection
 	closed bool
+	link   *downlink // criado com a PC; os forwarders guardam o seu
 
 	// signalingClient é o clientID da conexão que originou o signaling da PC
 	// (definido pelo voice_offer). voice_answer/ICE/erros de reneg vão só para
@@ -103,6 +103,9 @@ type Peer struct {
 	audioSlots       []*slot
 	screenAudioSlots []*slot
 
+	// Quantos slots este participante recebe, no máximo. Fixo desde a entrada.
+	receiveSlots ReceiveSlots
+
 	// slotsReady vira true quando allocateSlots publicou os slots. Não dá
 	// para inferir isso pelo tamanho dos pools: um pool pode ter tamanho 0.
 	slotsReady bool
@@ -131,7 +134,8 @@ type Peer struct {
 	// republish.go).
 	publishEpoch map[string]uint64
 
-	audioSet []string // top-K de áudio atual (p/ detecção de mudança)
+	audioSet      []string // top-K de áudio atual (p/ detecção de mudança)
+	audioRevision uint64   // cálculo de Room.audioSyncsLocked que o definiu
 
 	// routesRevision numera os snapshots de voice_audio_routes e
 	// voice_video_routes deste peer (ver VoiceAudioRoutes.Revision).
@@ -142,7 +146,11 @@ type Peer struct {
 	// BUNDLE (locais e remotos).
 	routeCSRCNext uint32
 	routeCSRCUsed uint32
-	remoteSSRCs   map[uint32]struct{}
+	// M-lines do último offer cujos candidates ICE não servem para nada (ver
+	// redundantICELines).
+	redundantICE iceLines
+
+	remoteSSRCs map[uint32]struct{}
 
 	// fila de renegociação (D4): worker sequencial por PC
 	renegQueue chan func() error
@@ -159,6 +167,7 @@ func newPeer(m *Manager, room *Room, userID, clientID string) *Peer {
 		id:              uuid.NewString(),
 		signalingClient: clientID,
 		routeCSRCNext:   rand.Uint32(),
+		receiveSlots:    defaultReceiveSlots(m.cfg),
 
 		muted: true,
 
@@ -202,19 +211,21 @@ func (p *Peer) audioRoutingSnapshot() (
 	muted bool,
 	track *webrtc.TrackRemote,
 	set []string,
+	slots int,
 ) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return true, nil, nil
+		return true, nil, nil, 0
 	}
 
 	// O áudio da tela tem faixa própria; o mute vale para o microfone mesmo
 	// durante a transmissão.
 	return p.muted,
 		p.trackOfKindLocked("audio"),
-		append([]string(nil), p.audioSet...)
+		append([]string(nil), p.audioSet...),
+		len(p.audioSlots)
 }
 
 // enqueue adiciona uma operação de signaling à fila do peer (não bloqueia).
@@ -315,6 +326,7 @@ func (p *Peer) ensurePC() bool {
 	if err != nil {
 		return false
 	}
+	link := p.attachDownlink(pc)
 	p.setupPCEvents(pc)
 
 	p.mu.Lock()
@@ -324,6 +336,7 @@ func (p *Peer) ensurePC() bool {
 		return false
 	}
 	p.pc = pc
+	p.link = link
 	return true
 }
 
@@ -393,7 +406,7 @@ func (p *Peer) handleOffer(
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  sdp,
+		SDP:  withoutSimulcast(sdp),
 	}); err != nil {
 		// Não deixe um SDP rejeitado contaminar o estado.
 		p.mu.Lock()
@@ -404,19 +417,12 @@ func (p *Peer) handleOffer(
 		return err
 	}
 
-	var (
-		videoSlots, audioSlots, screenAudioSlots []*slot
-		collisionUpdates                         []any
-		collisionPLIs                            []pliTarget
-	)
-	if firstOffer {
-		p.replaceOfferSSRCs(offerSSRCs)
-		videoSlots, audioSlots, screenAudioSlots, err = p.allocateSlots(pc)
-		if err != nil {
-			return err
-		}
-	} else {
-		collisionUpdates, collisionPLIs = p.replaceOfferSSRCs(offerSSRCs)
+	// No primeiro offer não há slot ocupado, logo nem colisão a anunciar.
+	collisionUpdates, collisionPLIs := p.replaceOfferSSRCs(offerSSRCs)
+
+	slots, err := p.allocateSlots(pc, receivingMIDs(sdp))
+	if err != nil {
+		return err
 	}
 
 	for kind, stopped := range map[string]bool{
@@ -426,7 +432,6 @@ func (p *Peer) handleOffer(
 	} {
 		if stopped {
 			p.bumpPublishEpoch(kind)
-			p.drainStopped(kind)
 		}
 	}
 	for _, kind := range restarted {
@@ -464,15 +469,16 @@ func (p *Peer) handleOffer(
 		PeerID:    p.id,
 		SDP:       answer.SDP,
 	})
-	if firstOffer {
+	if firstOffer || !slots.empty() {
 		// Publica os slots só após o voice_answer para que voice_video_routes
 		// de assinaturas pendentes nunca chegue antes da SDP que apresenta as
 		// tracks ao cliente.
-		p.publishSlots(videoSlots, audioSlots, screenAudioSlots)
-	} else if len(collisionUpdates) > 0 {
+		p.publishSlots(slots)
+	}
+	if len(collisionUpdates) > 0 {
 		p.sendRouteUpdates(collisionUpdates)
 		for _, target := range collisionPLIs {
-			sendPLIBurst(target.owner.PC(), target.track)
+			sendPLIBurst(target.owner.PC(), target.fanout)
 		}
 	}
 	return nil
@@ -491,6 +497,23 @@ func (p *Peer) handleAnswer(sdp string) error {
 	})
 }
 
+// noteOfferICE guarda as m-lines cujos candidates serão ignorados.
+func (p *Peer) noteOfferICE(redundant iceLines) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.redundantICE = redundant
+}
+
+// ignoresICE diz se o candidate é de uma m-line que não terá transporte próprio.
+func (p *Peer) ignoresICE(sdpMid string, sdpMLineIndex int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if sdpMid != "" {
+		return p.redundantICE.mids[sdpMid]
+	}
+	return p.redundantICE.indexes[sdpMLineIndex]
+}
+
 // addICECandidate entrega um candidate trickle de ICE do cliente à PC.
 func (p *Peer) addICECandidate(candidate, sdpMid string, sdpMLineIndex int) error {
 	pc := p.PC()
@@ -504,6 +527,7 @@ func (p *Peer) addICECandidate(candidate, sdpMid string, sdpMLineIndex int) erro
 // disparados por goroutines do pion; eles adquirem p.mu (nunca o inverso).
 func (p *Peer) setupPCEvents(pc *webrtc.PeerConnection) {
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		go drainReceiverRTCP(receiver, track.RID())
 		mid := ""
 		if tc := receiver.RTPTransceiver(); tc != nil {
 			mid = tc.Mid()
@@ -536,6 +560,24 @@ func (p *Peer) setupPCEvents(pc *webrtc.PeerConnection) {
 	})
 }
 
+// drainReceiverRTCP lê o RTCP de uma track recebida até o receiver fechar. O
+// conteúdo não interessa aqui, mas os interceptors do pion só processam o que é
+// lido: sem isso os sender reports do publisher são ignorados, os receiver
+// reports voltam sem LSR/DLSR e ele não consegue medir o RTT.
+func drainReceiverRTCP(receiver *webrtc.RTPReceiver, rid string) {
+	for {
+		var err error
+		if rid != "" {
+			_, _, err = receiver.ReadSimulcastRTCP(rid)
+		} else {
+			_, _, err = receiver.ReadRTCP()
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
 // onIncomingTrack classifica a track recebida (pelo mid) e a armazena. O
 // registro do SSRC (active speaker) é feito SEM p.mu para não criar o ciclo
 // de lock p.mu → m.ssrcMu → r.mu → p.mu.
@@ -548,11 +590,17 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		return
 	}
 
-	role, ok := p.activeMidRole[mid]
-	if !ok {
+	// O primeiro pacote pode chegar depois do offer que desligou a mídia. O pion
+	// não anuncia a track de novo, então ela é guardada para quando religarem; só
+	// o que está ligado é publicado. A exceção é outra m-line já ter assumido o
+	// papel: a track dela não pode ser trocada pela atrasada.
+	role, known := p.midRole[mid]
+	active, isActive := p.activeMidRole[mid]
+	if !known || ((!isActive || active != role) && hasRole(p.activeMidRole, role)) {
 		p.mu.Unlock()
 		return
 	}
+	epoch := p.publishEpoch[publishedKindOf(role)]
 
 	var newSSRC, oldSSRC uint32
 	var oldFanout *fanout
@@ -592,7 +640,7 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 	if collisionUpdates, collisionPLIs := p.rotateCollidingVideoSlots(trackSSRC); len(collisionUpdates) > 0 {
 		p.sendRouteUpdates(collisionUpdates)
 		for _, target := range collisionPLIs {
-			sendPLIBurst(target.owner.PC(), target.track)
+			sendPLIBurst(target.owner.PC(), target.fanout)
 		}
 	}
 
@@ -619,27 +667,32 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		}
 	}
 
-	switch role {
-	case roleAudio:
+	if role == roleAudio {
 		// P0: o active-speaker depende de ReadRTP. O reader precisa existir mesmo
 		// sem subscribers, senão scores/top-K nunca nascem.
 		_ = p.fanoutFor("audio", track)
-	case roleCamera:
-		// Só anuncia camera_on depois que a track está armazenada e portanto
-		// Subscribe(video) já pode passar em hasActiveTrack.
-		p.room.setPublishedKind(p, "video", true)
-		p.room.rebindPublishedTrack(p, "video", track)
-	case roleScreen:
-		// Mesmo contrato para screen share: o evento de estado passa a ser um
-		// sinal de "track pronta", não apenas intenção de publicar.
-		p.room.setPublishedKind(p, "screen", true)
-		p.room.rebindPublishedTrack(p, "screen", track)
-	case roleScreenAudio:
-		// O reader começa já: sem ele os pacotes ficariam acumulando no
-		// receiver enquanto ninguém assina o áudio da transmissão.
-		_ = p.fanoutFor("screen_audio", track)
-		p.room.setPublishedKind(p, "screen_audio", true)
-		p.room.rebindPublishedTrack(p, "screen_audio", track)
+		p.room.syncAudio()
+		return
+	}
+	// Só anuncia depois que a track está armazenada, e portanto Subscribe já pode
+	// passar em hasActiveTrack: o evento de estado é um sinal de "track pronta",
+	// não apenas de intenção de publicar.
+	kind := publishedKindOf(role)
+	_ = p.fanoutFor(kind, track)
+	p.announceTrack(kind, epoch, track)
+}
+
+// announceTrack anuncia kind como publicado e religa os slots que o assinam, se
+// nada mudou desde epoch e track ainda é a do kind. A checagem roda sob o lock que
+// a parada usa: uma parada que chega depois desmarca, e uma que chegou antes vence.
+func (p *Peer) announceTrack(kind string, epoch uint64, track *webrtc.TrackRemote) {
+	current := false
+	p.room.changeState(p, func() bool {
+		current = !p.closed && p.publishEpoch[kind] == epoch && p.trackOfKindLocked(kind) == track
+		return current && p.setPublishedLocked(kind, true)
+	})
+	if current {
+		p.room.rebindPublishedTrack(p, kind, track)
 	}
 }
 
@@ -693,22 +746,40 @@ func (p *Peer) rebindSlot(pub *Peer, kind string, track *webrtc.TrackRemote) {
 	p.sendRouteUpdates(updates)
 
 	if rebound && isVideoKind(kind) {
-		sendPLIBurst(pub.PC(), track)
+		sendPLIBurst(pub.PC(), fanout)
 	}
 }
 
-// allocateSlots cria os slots de envio (N vídeo + K áudio + S áudio de tela)
-// com tracks placeholder (D5). A ordem importa: o AddTrack do pion reaproveita
-// os transceivers na ordem das m-lines do offer, então os K primeiros
-// transceivers de áudio do cliente ficam com o microfone dos participantes e
-// os S seguintes com o áudio das transmissões. Cliente que não oferece os S
-// extras entra normalmente e apenas não recebe esse áudio. As chamadas AddTrack
-// são feitas SEM p.mu; as slices de slots são publicadas por publishSlots após
-// o voice_answer.
-func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*slot, error) {
-	n := p.m.cfg.VoiceVideoSlots
-	k := p.m.cfg.VoiceAudioSlots
-	sa := p.m.cfg.VoiceScreenAudioSlots
+// allocateSlots cria os slots de envio nas m-lines deste offer em que o cliente
+// recebe (receiving), até o combinado para ele (receiveSlots). Um slot sem
+// m-line seria ocupado como os outros, e a voz ou o vídeo colocado nele nunca
+// chegaria. Um offer posterior com mais m-lines completa os que faltam.
+//
+// A ordem importa: o AddTrack do pion usa os transceivers na ordem das m-lines
+// do offer, então as primeiras m-lines de áudio ficam com o microfone dos
+// participantes e as seguintes com o áudio das transmissões. As chamadas
+// AddTrack são feitas SEM p.mu; os slots são publicados por publishSlots após o
+// voice_answer.
+func (p *Peer) allocateSlots(pc *webrtc.PeerConnection, receiving map[string]bool) (newSlots, error) {
+	p.mu.Lock()
+	haveVideo, haveAudio, haveScreenAudio := len(p.videoSlots), len(p.audioSlots), len(p.screenAudioSlots)
+	p.mu.Unlock()
+
+	videoLines, audioLines := 0, 0
+	for _, transceiver := range pc.GetTransceivers() {
+		if transceiver.Sender() != nil || !receiving[transceiver.Mid()] {
+			continue
+		}
+		if transceiver.Kind() == webrtc.RTPCodecTypeVideo {
+			videoLines++
+		} else {
+			audioLines++
+		}
+	}
+	video := min(p.receiveSlots.Video-haveVideo, videoLines)
+	audio := min(p.receiveSlots.Audio-haveAudio, audioLines)
+	screenAudio := min(p.receiveSlots.ScreenAudio-haveScreenAudio, audioLines-audio)
+
 	videoCodec := p.m.api.videoCodec.RTPCodecCapability
 	audioCodec := webrtc.RTPCodecCapability{
 		MimeType:  webrtc.MimeTypeOpus,
@@ -716,22 +787,49 @@ func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*sl
 		Channels:  2,
 	}
 
-	videoSlots := make([]*slot, 0, n)
-	for i := 0; i < n; i++ {
-		track, err := webrtc.NewTrackLocalStaticRTP(
-			videoCodec,
-			fmt.Sprintf("papo-video-%d", i),
-			"papo-video",
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
+	var (
+		slots newSlots
+		err   error
+	)
+	if slots.video, err = p.addSlots(pc, videoCodec, "papo-video", haveVideo, video); err != nil {
+		return newSlots{}, err
+	}
+	if slots.audio, err = p.addSlots(pc, audioCodec, "papo-audio", haveAudio, audio); err != nil {
+		return newSlots{}, err
+	}
+	if slots.screenAudio, err = p.addSlots(pc, audioCodec, "papo-screen-audio", haveScreenAudio, screenAudio); err != nil {
+		return newSlots{}, err
+	}
+	return slots, nil
+}
 
+// newSlots são os slots criados por um offer, ainda não publicados.
+type newSlots struct {
+	video, audio, screenAudio []*slot
+}
+
+func (n newSlots) empty() bool {
+	return len(n.video)+len(n.audio)+len(n.screenAudio) == 0
+}
+
+// addSlots cria count slots de uma faixa placeholder cada (D5), numerados a
+// partir de first.
+func (p *Peer) addSlots(
+	pc *webrtc.PeerConnection,
+	codec webrtc.RTPCodecCapability,
+	stream string,
+	first, count int,
+) ([]*slot, error) {
+	slots := make([]*slot, 0, max(count, 0))
+	for i := first; i < first+count; i++ {
+		track, err := webrtc.NewTrackLocalStaticRTP(codec, fmt.Sprintf("%s-%d", stream, i), stream)
+		if err != nil {
+			return nil, err
+		}
 		sender, err := pc.AddTrack(track)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
-
 		s := &slot{
 			peer:   p,
 			sender: sender,
@@ -739,58 +837,9 @@ func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*sl
 			ssrc:   senderSSRC(sender),
 		}
 		s.startRTCPFeedback()
-		videoSlots = append(videoSlots, s)
+		slots = append(slots, s)
 	}
-
-	audioSlots := make([]*slot, 0, k)
-	for i := 0; i < k; i++ {
-		track, err := webrtc.NewTrackLocalStaticRTP(
-			audioCodec,
-			fmt.Sprintf("papo-audio-%d", i),
-			"papo-audio",
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		sender, err := pc.AddTrack(track)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		audioSlots = append(audioSlots, &slot{
-			peer:   p,
-			sender: sender,
-			local:  track,
-			ssrc:   senderSSRC(sender),
-		})
-	}
-
-	screenAudioSlots := make([]*slot, 0, sa)
-	for i := 0; i < sa; i++ {
-		track, err := webrtc.NewTrackLocalStaticRTP(
-			audioCodec,
-			fmt.Sprintf("papo-screen-audio-%d", i),
-			"papo-screen-audio",
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		sender, err := pc.AddTrack(track)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		screenAudioSlots = append(screenAudioSlots, &slot{
-			peer:   p,
-			sender: sender,
-			local:  track,
-			ssrc:   senderSSRC(sender),
-		})
-	}
-
-	return videoSlots, audioSlots, screenAudioSlots, nil
+	return slots, nil
 }
 
 func senderSSRC(sender *webrtc.RTPSender) uint32 {
@@ -803,15 +852,15 @@ func senderSSRC(sender *webrtc.RTPSender) uint32 {
 	return 0
 }
 
-func (p *Peer) publishSlots(videoSlots, audioSlots, screenAudioSlots []*slot) {
+func (p *Peer) publishSlots(slots newSlots) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
-	p.videoSlots = videoSlots
-	p.audioSlots = audioSlots
-	p.screenAudioSlots = screenAudioSlots
+	p.videoSlots = append(p.videoSlots, slots.video...)
+	p.audioSlots = append(p.audioSlots, slots.audio...)
+	p.screenAudioSlots = append(p.screenAudioSlots, slots.screenAudio...)
 	p.slotsReady = true
 
 	pending := make([]pendingVideoSubscription, 0, len(p.pendingVideoSubs))
@@ -827,6 +876,7 @@ func (p *Peer) publishSlots(videoSlots, audioSlots, screenAudioSlots []*slot) {
 			p.sendError(err)
 		}
 	}
+	p.room.syncAudio()
 }
 
 // trackOfKind retorna a track recebida do peer para o kind
@@ -890,18 +940,23 @@ func (p *Peer) hasActiveTrack(kind string) bool {
 }
 
 // fanoutFor retorna o fanout (reader único) da track do kind, criando sob
-// demanda. Retorna nil quando a track é nil. O caller NÃO pode estar segurando
-// p.mu (adquire internamente) — os callers resolvem o fanout ANTES de segurar
-// o lock do subscriber (evita subscriber.mu → publisher.mu).
+// demanda. O caller NÃO pode estar segurando p.mu (adquire internamente) — os
+// callers resolvem o fanout ANTES de segurar o lock do subscriber (evita
+// subscriber.mu → publisher.mu).
 //
 // Se a track do kind mudou (renegociação), o fanout antigo é destruído e um
-// novo é criado para a track nova.
+// novo é criado para a track nova. Retorna nil quando o peer já fechou ou track
+// não é mais a do kind: quem a resolveu antes da troca destruiria o fanout novo
+// e calaria todos os que já o ouvem.
 func (p *Peer) fanoutFor(kind string, track *webrtc.TrackRemote) *fanout {
 	if track == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed || p.storedTrackLocked(kind) != track {
+		return nil
+	}
 	if f := p.fanouts[kind]; f != nil && f.track == track {
 		return f
 	}
@@ -911,15 +966,30 @@ func (p *Peer) fanoutFor(kind string, track *webrtc.TrackRemote) *fanout {
 	f := newFanout(track)
 	p.fanouts[kind] = f
 
-	// Áudio precisa ser lido mesmo sem subscribers para alimentar active
-	// speaker; o áudio da tela também começa já, para não acumular pacotes
-	// enquanto ninguém assina. Vídeo/screen ficam lazy até assignWithFanout(),
-	// para não consumir o keyframe inicial antes do subscriber estar conectado.
-	if !isVideoKind(kind) {
-		f.start()
-	}
+	// Toda track é lida desde que chega, mesmo sem subscribers. O active speaker
+	// depende disso no áudio, e os interceptors do pion só veem o que é lido: os
+	// pacotes de um vídeo que ninguém assiste sairiam no feedback TWCC como
+	// perdidos e derrubariam a estimativa de banda do publisher. Quem assina
+	// depois recebe um keyframe novo, pedido por assignSlot e pelo forwarder.
+	f.start()
 
 	return f
+}
+
+// storedTrackLocked retorna a última track recebida do kind, publicando ou não
+// (compare com trackOfKindLocked). O caller segura p.mu.
+func (p *Peer) storedTrackLocked(kind string) *webrtc.TrackRemote {
+	switch kind {
+	case "video":
+		return p.videoTrack
+	case "screen":
+		return p.screenTrack
+	case "screen_audio":
+		return p.screenAudioTrack
+	case "audio":
+		return p.audioTrack
+	}
+	return nil
 }
 
 // stopAllFanouts destrói todos os fanouts do peer (chamado em close).
@@ -936,11 +1006,8 @@ func (p *Peer) stopAllFanouts() {
 	}
 }
 
-func videoSubscriptionKey(pub *Peer, kind string) string {
-	if pub == nil {
-		return ""
-	}
-	return pub.userID + ":" + kind
+func videoSubscriptionKey(pubID, kind string) string {
+	return pubID + ":" + kind
 }
 
 // subscribeTrack assina uma track explícita do publisher (video, screen ou
@@ -957,7 +1024,7 @@ func (p *Peer) subscribeTrack(pub *Peer, kind string) error {
 		return ErrVoiceRoomClosed
 	}
 	if !p.slotsReady {
-		p.pendingVideoSubs[videoSubscriptionKey(pub, kind)] = pendingVideoSubscription{
+		p.pendingVideoSubs[videoSubscriptionKey(pub.userID, kind)] = pendingVideoSubscription{
 			pub:  pub,
 			kind: kind,
 		}
@@ -1003,12 +1070,21 @@ func (p *Peer) assignSlot(pub *Peer, kind string) error {
 
 	p.mu.Unlock()
 
+	// O publisher pode ter saído desde que a track foi resolvida. removePeer o
+	// tira da sala antes de liberar os slots que ele ocupa: ou este já foi
+	// liberado, ou a saída é visível aqui. Sem isso o slot ficaria preso a um
+	// peer fechado até o fim da call.
+	if p.room.peer(pub.userID) != pub {
+		p.releaseFrom(pub, kind)
+		return ErrVoiceNotFound
+	}
+
 	p.sendRouteUpdates(updates)
 
 	if isVideoKind(kind) {
 		// Pion chamada com p.mu solto. Um pequeno burst melhora a recuperação
 		// quando o primeiro PLI coincide com a ativação do encoder/browser.
-		sendPLIBurst(pubPC, track)
+		sendPLIBurst(pubPC, fanout)
 	}
 
 	return nil
@@ -1032,18 +1108,15 @@ func (p *Peer) findSlotFor(owner *Peer, kind string) *slot {
 	return nil
 }
 
-// releaseSlot para de forwardar a track do publisher (o slot fica vazio).
+// releaseSlot para de forwardar a track do publisher (o slot fica vazio). Vale
+// para o usuário, não para uma entrada dele na call.
 func (p *Peer) releaseSlot(pubID, kind string) {
-	pub := p.room.peer(pubID) // resolve ANTES de p.mu (evita p.mu → r.mu)
-
 	p.mu.Lock()
 	before := p.slotRoutesLocked(routeScopeForKind(kind))
-	if pub != nil {
-		delete(p.pendingVideoSubs, videoSubscriptionKey(pub, kind))
-		for _, s := range p.slotPoolLocked(kind) {
-			if s.owner == pub && s.kind == kind {
-				s.release()
-			}
+	delete(p.pendingVideoSubs, videoSubscriptionKey(pubID, kind))
+	for _, s := range p.slotPoolLocked(kind) {
+		if s.owner != nil && s.owner.userID == pubID && s.kind == kind {
+			s.release()
 		}
 	}
 	updates := p.routeUpdatesLocked(before)
@@ -1095,8 +1168,8 @@ func sameAudioRoutes(a, b []VoiceAudioRoute) bool {
 const maxOfferSSRCs = 64
 
 type pliTarget struct {
-	owner *Peer
-	track *webrtc.TrackRemote
+	owner  *Peer
+	fanout *fanout
 }
 
 // collectOfferSSRCs extrai até maxOfferSSRCs valores únicos de a=ssrc:<id>
@@ -1211,7 +1284,7 @@ func (p *Peer) rotateCollidingVideoSlotsLocked(ssrcs []uint32) ([]any, []pliTarg
 			continue
 		}
 		s.assignWithFanout(s.owner, s.kind, s.src, s.fwd.fanout)
-		plis = append(plis, pliTarget{owner: s.owner, track: s.src})
+		plis = append(plis, pliTarget{owner: s.owner, fanout: s.fwd.fanout})
 	}
 	return p.routeUpdatesLocked(before), plis
 }
@@ -1278,6 +1351,7 @@ func (p *Peer) videoRoutesLocked() []VoiceVideoRoute {
 			TrackID: s.local.ID(),
 			UserID:  s.owner.userID,
 			Kind:    s.kind,
+			Paused:  s.paused,
 		}
 		if s.fwd != nil && s.fwd.routeID != 0 {
 			route.RTPRouteID = s.fwd.routeID
@@ -1374,13 +1448,19 @@ func (p *Peer) sendRouteUpdates(updates []any) {
 }
 
 // releaseAllFrom libera todos os slots do subscriber que forwardam do
-// publisher (vídeo + áudio) — usado quando o publisher sai da sala.
+// publisher (vídeo + áudio) e cancela as assinaturas pendentes dele — usado
+// quando o publisher sai da sala.
 func (p *Peer) releaseAllFrom(pub *Peer) {
 	if pub == nil {
 		return
 	}
 	p.mu.Lock()
 	before := p.slotRoutesLocked(routeScopeAll)
+	for key, sub := range p.pendingVideoSubs {
+		if sub.pub == pub {
+			delete(p.pendingVideoSubs, key)
+		}
+	}
 	for _, s := range p.videoSlots {
 		if s.owner == pub {
 			s.release()
@@ -1411,7 +1491,7 @@ func (p *Peer) releaseFrom(pub *Peer, kind string) {
 
 	p.mu.Lock()
 	before := p.slotRoutesLocked(routeScopeForKind(kind))
-	delete(p.pendingVideoSubs, videoSubscriptionKey(pub, kind))
+	delete(p.pendingVideoSubs, videoSubscriptionKey(pub.userID, kind))
 	for _, s := range p.slotPoolLocked(kind) {
 		if s.owner == pub && s.kind == kind {
 			s.release()
@@ -1427,7 +1507,9 @@ func (p *Peer) releaseFrom(pub *Peer, kind string) {
 //
 // Publishers que continuam no conjunto permanecem no mesmo slot.
 // Uma mudança na ordem do ranking não deve reassociar todos os slots.
+// Um cálculo mais antigo que o já aplicado é ignorado.
 func (p *Peer) setAudioSet(
+	revision uint64,
 	set []string,
 	owners []*Peer,
 	tracks []*webrtc.TrackRemote,
@@ -1454,6 +1536,11 @@ func (p *Peer) setAudioSet(
 		p.mu.Unlock()
 		return
 	}
+	if revision < p.audioRevision {
+		p.mu.Unlock()
+		return
+	}
+	p.audioRevision = revision
 	before := p.slotRoutesLocked(routeScopeAudio)
 
 	// Não mantenha referência à slice do caller.
@@ -1502,8 +1589,8 @@ func (p *Peer) setAudioSet(
 
 		assigned[owner] = true
 
-		// Mesmo publisher e mesma track: não mexe no slot.
-		if s.src == tracks[idx] {
+		// Mesmo publisher, mesma track e mesmo reader: não mexe no slot.
+		if s.src == tracks[idx] && s.fwd != nil && s.fwd.fanout == fanouts[idx] {
 			continue
 		}
 
@@ -1563,43 +1650,30 @@ func (p *Peer) setAudioSet(
 	p.sendRouteUpdates(updates)
 }
 
-// sendPLI pede um keyframe ao publisher na troca de conteúdo de slot de vídeo
-// (D7). O PLI vai na PC do publisher, para o SSRC da track.
-func sendPLI(pc *webrtc.PeerConnection, track *webrtc.TrackRemote) {
-	if pc == nil || track == nil {
-		return
+// requestKeyframe pede ao peer um keyframe da track do fanout.
+func (p *Peer) requestKeyframe(f *fanout) {
+	if p != nil {
+		f.requestKeyframe(p.PC())
 	}
-	_ = pc.WriteRTCP([]rtcp.Packet{
-		&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())},
-	})
 }
 
-func (p *Peer) requestKeyframe(track *webrtc.TrackRemote) {
-	if p == nil || track == nil {
+// sendPLIBurst pede um keyframe e repete o pedido, mas só enquanto alguém ainda o
+// espera: cada um a mais vai inteiro para todos os espectadores, e num link justo
+// enche a fila em que a voz também está.
+func sendPLIBurst(pc *webrtc.PeerConnection, fanout *fanout) {
+	if pc == nil || fanout == nil {
 		return
 	}
-
-	pc := p.PC()
-	if pc == nil {
-		return
-	}
-
-	sendPLI(pc, track)
-}
-
-func sendPLIBurst(pc *webrtc.PeerConnection, track *webrtc.TrackRemote) {
-	sendPLI(pc, track)
-	if pc == nil || track == nil {
-		return
-	}
+	fanout.requestKeyframe(pc)
 	go func() {
 		for _, delay := range []time.Duration{250 * time.Millisecond, time.Second} {
 			time.Sleep(delay)
 			if pc.ConnectionState() == webrtc.PeerConnectionStateClosed ||
-				pc.ConnectionState() == webrtc.PeerConnectionStateFailed {
+				pc.ConnectionState() == webrtc.PeerConnectionStateFailed ||
+				!fanout.needsKeyframe() {
 				return
 			}
-			sendPLI(pc, track)
+			fanout.requestKeyframe(pc)
 		}
 	}()
 }
@@ -1623,29 +1697,23 @@ func (p *Peer) updateMediaIntent(cameraOn, screenSharing *bool) {
 	}
 }
 
-func (p *Peer) updatePublishedMedia(
-	cameraOn,
-	screenSharing,
-	screenAudio *bool,
-) (models.VoiceState, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	changed := false
-	if cameraOn != nil && p.cameraOn != *cameraOn {
-		p.cameraOn = *cameraOn
-		changed = true
+// setPublishedLocked marca o kind como publicado ou não e diz se mudou. Roda em
+// Room.changeState.
+func (p *Peer) setPublishedLocked(kind string, on bool) bool {
+	var published *bool
+	switch kind {
+	case "video":
+		published = &p.cameraOn
+	case "screen":
+		published = &p.screenSharing
+	case "screen_audio":
+		published = &p.screenAudio
+	default:
+		return false
 	}
-	if screenSharing != nil && p.screenSharing != *screenSharing {
-		p.screenSharing = *screenSharing
-		changed = true
-	}
-	if screenAudio != nil && p.screenAudio != *screenAudio {
-		p.screenAudio = *screenAudio
-		changed = true
-	}
-
-	return p.stateLocked(), changed
+	changed := *published != on
+	*published = on
+	return changed
 }
 
 // stateLocked monta o estado de voz do peer (o caller segura p.mu).
@@ -1666,23 +1734,6 @@ func (p *Peer) state() models.VoiceState {
 	return p.stateLocked()
 }
 
-// updateState atualiza o estado de voz (campos nil não mudam) e retorna o
-// estado resultante.
-func (p *Peer) updateState(muted, cameraOn, screenSharing *bool) models.VoiceState {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if muted != nil {
-		p.muted = *muted
-	}
-	if cameraOn != nil {
-		p.cameraOn = *cameraOn
-	}
-	if screenSharing != nil {
-		p.screenSharing = *screenSharing
-	}
-	return p.stateLocked()
-}
-
 // close fecha a PeerConnection e para o worker de renegociação (idempotente).
 func (p *Peer) close() {
 	p.mu.Lock()
@@ -1696,6 +1747,13 @@ func (p *Peer) close() {
 	p.pc = nil
 	audioSSRC := p.audioSSRC
 	p.audioSSRC = 0
+	// Os forwarders de quem sai param aqui: nos fanouts dos outros, eles
+	// continuariam copiando cada pacote até o publisher parar.
+	for _, pool := range [][]*slot{p.videoSlots, p.audioSlots, p.screenAudioSlots} {
+		for _, s := range pool {
+			s.release()
+		}
+	}
 	p.mu.Unlock()
 
 	// Encerra os fanouts (readers únicos das tracks) ANTES de fechar a PC:

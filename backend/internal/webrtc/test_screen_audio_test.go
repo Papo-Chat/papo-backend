@@ -112,7 +112,7 @@ func TestMutedScreenSharerMicIsNotRouted(t *testing.T) {
 		activeMidRole: map[string]trackRole{},
 	}
 
-	muted, _, _ := p.audioRoutingSnapshot()
+	muted, _, _, _ := p.audioRoutingSnapshot()
 	if !muted {
 		t.Fatal("peer mutado e transmitindo deveria continuar mutado no roteamento de mic")
 	}
@@ -136,7 +136,7 @@ func TestScreenAudioForwarderDoesNotWaitForKeyframe(t *testing.T) {
 	fan := newFanout(&webrtc.TrackRemote{})
 	s := &slot{local: local}
 	f := newForwarder(s, owner, "screen_audio", fan)
-	if f.waitingKeyframe {
+	if f.waitingKeyframe.Load() {
 		t.Fatal("forwarder de screen_audio nasceu esperando keyframe")
 	}
 
@@ -155,7 +155,7 @@ func TestScreenAudioForwarderDoesNotWaitForKeyframe(t *testing.T) {
 	if f.resyncNeeded.Load() {
 		t.Fatal("forwarder não consumiu o pacote")
 	}
-	if f.waitingKeyframe {
+	if f.waitingKeyframe.Load() {
 		t.Fatal("overflow colocou o áudio da tela em espera de keyframe")
 	}
 	if f.wasMuted {
@@ -172,7 +172,7 @@ func TestScreenAudioRoutesKindAndRelease(t *testing.T) {
 		events <- event
 	}
 
-	room := &Room{m: m, channelID: "voice-channel", peers: map[string]*Peer{}}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: map[string]*Peer{}}
 	pub := &Peer{userID: "streamer"}
 	room.peers["streamer"] = pub
 	sub := &Peer{
@@ -297,10 +297,12 @@ func newVoiceTestClient(
 	m *Manager,
 	channel, userID string,
 	recvAudio, recvVideo int,
+	options ...func(*webrtc.API),
 ) *voiceTestClient {
 	t.Helper()
 
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	api := webrtc.NewAPI(options...)
+	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatalf("NewPeerConnection(%s): %v", userID, err)
 	}
@@ -568,6 +570,7 @@ func newVoiceTestHarness(t *testing.T) *voiceTestHarness {
 	}
 	m.api = api
 	t.Cleanup(m.Shutdown)
+	t.Cleanup(func() { settleAll(t, m) })
 
 	h := &voiceTestHarness{
 		t:          t,
@@ -595,13 +598,21 @@ func newVoiceTestHarness(t *testing.T) *voiceTestHarness {
 
 // join entra na sala com um cliente que oferece o microfone + recvAudio/
 // recvVideo m-lines de recepção.
-func (h *voiceTestHarness) join(userID string, recvAudio, recvVideo int) *voiceTestClient {
+func (h *voiceTestHarness) join(userID string, recvAudio, recvVideo int, options ...func(*webrtc.API)) *voiceTestClient {
 	h.t.Helper()
-	c := newVoiceTestClient(h.t, h.m, h.channel, userID, recvAudio, recvVideo)
+	return h.joinWanting(userID, ReceiveSlotsRequest{}, recvAudio, recvVideo, options...)
+}
+
+// joinWanting entra pedindo no voice_join quantas faixas quer receber.
+func (h *voiceTestHarness) joinWanting(
+	userID string, want ReceiveSlotsRequest, recvAudio, recvVideo int, options ...func(*webrtc.API),
+) *voiceTestClient {
+	h.t.Helper()
+	c := newVoiceTestClient(h.t, h.m, h.channel, userID, recvAudio, recvVideo, options...)
 	h.mu.Lock()
 	h.clients[c.clientID] = c
 	h.mu.Unlock()
-	if err := h.m.Join(h.channel, userID, c.clientID); err != nil {
+	if err := h.m.Join(h.channel, userID, c.clientID, want); err != nil {
 		h.t.Fatalf("Join(%s): %v", userID, err)
 	}
 	return c
@@ -609,10 +620,10 @@ func (h *voiceTestHarness) join(userID string, recvAudio, recvVideo int) *voiceT
 
 // joinCurrent entra com um cliente atualizado: K slots de microfone (um deles
 // na m-line do próprio mic) + S de áudio de tela + N de vídeo.
-func (h *voiceTestHarness) joinCurrent(userID string) *voiceTestClient {
+func (h *voiceTestHarness) joinCurrent(userID string, options ...func(*webrtc.API)) *voiceTestClient {
 	h.t.Helper()
 	cfg := h.m.cfg
-	return h.join(userID, cfg.VoiceAudioSlots-1+cfg.VoiceScreenAudioSlots, cfg.VoiceVideoSlots)
+	return h.join(userID, cfg.VoiceAudioSlots-1+cfg.VoiceScreenAudioSlots, cfg.VoiceVideoSlots, options...)
 }
 
 func (h *voiceTestHarness) waitScreenAudioState(userID string, want bool) {

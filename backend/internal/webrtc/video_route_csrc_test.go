@@ -19,7 +19,7 @@ func TestVideoRouteCSRCUniqueAcrossSlotsAndRebinds(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
 
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
 	sub.videoSlots = []*slot{
@@ -79,7 +79,7 @@ func TestVideoRouteCSRCUniqueAcrossSlotsAndRebinds(t *testing.T) {
 
 func TestVideoRouteCSRCSkipsKnownSSRCs(t *testing.T) {
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	p := newPeer(m, room, "sub", "sub-client")
 	defer p.close()
 
@@ -106,7 +106,7 @@ func TestVideoRouteCSRCSkipsKnownSSRCs(t *testing.T) {
 
 func TestVideoRouteCSRCExhaustionFailsClosed(t *testing.T) {
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	p := newPeer(m, room, "sub", "sub-client")
 	defer p.close()
 
@@ -132,7 +132,7 @@ func TestVideoRouteCSRCExhaustionFailsClosed(t *testing.T) {
 func TestDelayedForwarderWriteKeepsOldCSRC(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
@@ -201,7 +201,7 @@ func TestAudioAndVideoRouteSnapshotsDecoupled(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(_ string, ev any) { events <- ev }
 
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
 	sub.audioSlots = []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}}
@@ -230,7 +230,7 @@ func TestAudioAndVideoRouteSnapshotsDecoupled(t *testing.T) {
 	}
 
 	// Mudar áudio só emite voice_audio_routes.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{audioTrack})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{audioTrack})
 	evs := drain()
 	if len(evs) != 1 {
 		t.Fatalf("setAudioSet emitiu %d eventos (%#v), esperado 1", len(evs), evs)
@@ -300,7 +300,7 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
@@ -343,7 +343,7 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 	if routesEvent.Routes[1].RTPRouteID != csrcB {
 		t.Fatalf("slot 1 (não colidente) mudou de %#x para %#x", csrcB, routesEvent.Routes[1].RTPRouteID)
 	}
-	if len(plis) != 1 || plis[0].owner != pubA || plis[0].track != pubA.videoTrack {
+	if len(plis) != 1 || plis[0].owner != pubA || plis[0].fanout.track != pubA.videoTrack {
 		t.Fatalf("alvos de PLI = %#v, esperado apenas pubA", plis)
 	}
 
@@ -379,7 +379,7 @@ func TestOfferSSRCsBoundedAcrossRepeatedOffers(t *testing.T) {
 
 	// Offers repetidos com SSRCs arbitrários substituem o conjunto sem crescer.
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	p := newPeer(m, room, "sub", "sub-client")
 	defer p.close()
 
@@ -442,7 +442,7 @@ func (f *dropSeqOnceFactory) NewInterceptor(_ string) (interceptor.Interceptor, 
 
 // TestVideoRouteCSRCPreservedThroughDefaultInterceptorsAndNACK verifica em uma
 // PeerConnection real do Pion com RegisterDefaultInterceptors (NACK responder,
-// NACK generator, TWCC e GCC) que:
+// NACK generator e TWCC) que:
 //   - forwarder.writeRTP preserva CC=1 e CSRC[0]==routeID na ponta receptora;
 //   - o overhead no fio é exatamente 4 bytes (1 CSRC, sem extensão customizada);
 //   - um pacote descartado na primeira transmissão é recuperado via RTCP NACK
@@ -626,7 +626,7 @@ func TestLiveOfferSSRCCollisionRotatesActiveVideoSlotCSRC(t *testing.T) {
 	m.signaler.SendToClient = func(_ string, ev any) { events <- ev }
 	defer m.Shutdown()
 
-	if err := m.Join("voice-channel", "sub", "sub-client"); err != nil {
+	if err := m.Join("voice-channel", "sub", "sub-client", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	room := m.getRoom("voice-channel")
