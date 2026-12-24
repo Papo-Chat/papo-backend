@@ -112,7 +112,7 @@ func TestMutedScreenSharerMicIsNotRouted(t *testing.T) {
 		activeMidRole: map[string]trackRole{},
 	}
 
-	muted, _, _ := p.audioRoutingSnapshot()
+	muted, _, _, _ := p.audioRoutingSnapshot()
 	if !muted {
 		t.Fatal("peer mutado e transmitindo deveria continuar mutado no roteamento de mic")
 	}

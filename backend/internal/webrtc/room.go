@@ -81,6 +81,7 @@ type audioPeerView struct {
 	muted   bool
 	track   *webrtc.TrackRemote
 	current []string
+	slots   int // quantos microfones ele recebe ao mesmo tempo
 }
 
 func (r *Room) stableSelectLocked(
@@ -217,13 +218,14 @@ func (r *Room) audioViewsLocked() map[string]audioPeerView {
 			continue
 		}
 
-		muted, track, current := p.audioRoutingSnapshot()
+		muted, track, current, slots := p.audioRoutingSnapshot()
 
 		views[id] = audioPeerView{
 			peer:    p,
 			muted:   muted,
 			track:   track,
 			current: current,
+			slots:   slots,
 		}
 	}
 
@@ -394,7 +396,7 @@ func (r *Room) audioSyncsLocked(views map[string]audioPeerView, now time.Time) [
 	r.audioRevision++
 	syncs := make([]audioSync, 0, len(views))
 	for id, view := range views {
-		set := r.audioSetLocked(id, view.current, now, views)
+		set := r.audioSetLocked(id, view.current, view.slots, now, views)
 		owners, tracks := resolveAudioFromViews(set, views)
 		syncs = append(syncs, audioSync{
 			peer:     view.peer,
@@ -437,11 +439,10 @@ func (r *Room) syncAudio() {
 func (r *Room) audioSetLocked(
 	excludeID string,
 	current []string,
+	k int,
 	now time.Time,
 	views map[string]audioPeerView,
 ) []string {
-	k := r.m.cfg.VoiceAudioSlots
-
 	candidates := make([]scoredCandidate, 0, len(views))
 
 	for id, view := range views {

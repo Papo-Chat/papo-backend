@@ -104,6 +104,9 @@ type Peer struct {
 	audioSlots       []*slot
 	screenAudioSlots []*slot
 
+	// Quantos slots este participante recebe, no máximo. Fixo desde a entrada.
+	receiveSlots ReceiveSlots
+
 	// slotsReady vira true quando allocateSlots publicou os slots. Não dá
 	// para inferir isso pelo tamanho dos pools: um pool pode ter tamanho 0.
 	slotsReady bool
@@ -165,6 +168,7 @@ func newPeer(m *Manager, room *Room, userID, clientID string) *Peer {
 		id:              uuid.NewString(),
 		signalingClient: clientID,
 		routeCSRCNext:   rand.Uint32(),
+		receiveSlots:    defaultReceiveSlots(m.cfg),
 
 		muted: true,
 
@@ -208,19 +212,21 @@ func (p *Peer) audioRoutingSnapshot() (
 	muted bool,
 	track *webrtc.TrackRemote,
 	set []string,
+	slots int,
 ) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	if p.closed {
-		return true, nil, nil
+		return true, nil, nil, 0
 	}
 
 	// O áudio da tela tem faixa própria; o mute vale para o microfone mesmo
 	// durante a transmissão.
 	return p.muted,
 		p.trackOfKindLocked("audio"),
-		append([]string(nil), p.audioSet...)
+		append([]string(nil), p.audioSet...),
+		len(p.audioSlots)
 }
 
 // enqueue adiciona uma operação de signaling à fila do peer (não bloqueia).
@@ -412,19 +418,12 @@ func (p *Peer) handleOffer(
 		return err
 	}
 
-	var (
-		videoSlots, audioSlots, screenAudioSlots []*slot
-		collisionUpdates                         []any
-		collisionPLIs                            []pliTarget
-	)
-	if firstOffer {
-		p.replaceOfferSSRCs(offerSSRCs)
-		videoSlots, audioSlots, screenAudioSlots, err = p.allocateSlots(pc)
-		if err != nil {
-			return err
-		}
-	} else {
-		collisionUpdates, collisionPLIs = p.replaceOfferSSRCs(offerSSRCs)
+	// No primeiro offer não há slot ocupado, logo nem colisão a anunciar.
+	collisionUpdates, collisionPLIs := p.replaceOfferSSRCs(offerSSRCs)
+
+	slots, err := p.allocateSlots(pc, receivingMIDs(sdp))
+	if err != nil {
+		return err
 	}
 
 	for kind, stopped := range map[string]bool{
@@ -471,12 +470,13 @@ func (p *Peer) handleOffer(
 		PeerID:    p.id,
 		SDP:       answer.SDP,
 	})
-	if firstOffer {
+	if firstOffer || !slots.empty() {
 		// Publica os slots só após o voice_answer para que voice_video_routes
 		// de assinaturas pendentes nunca chegue antes da SDP que apresenta as
 		// tracks ao cliente.
-		p.publishSlots(videoSlots, audioSlots, screenAudioSlots)
-	} else if len(collisionUpdates) > 0 {
+		p.publishSlots(slots)
+	}
+	if len(collisionUpdates) > 0 {
 		p.sendRouteUpdates(collisionUpdates)
 		for _, target := range collisionPLIs {
 			sendPLIBurst(target.owner.PC(), target.fanout)
@@ -741,18 +741,36 @@ func (p *Peer) rebindSlot(pub *Peer, kind string, track *webrtc.TrackRemote) {
 	}
 }
 
-// allocateSlots cria os slots de envio (N vídeo + K áudio + S áudio de tela)
-// com tracks placeholder (D5). A ordem importa: o AddTrack do pion reaproveita
-// os transceivers na ordem das m-lines do offer, então os K primeiros
-// transceivers de áudio do cliente ficam com o microfone dos participantes e
-// os S seguintes com o áudio das transmissões. Cliente que não oferece os S
-// extras entra normalmente e apenas não recebe esse áudio. As chamadas AddTrack
-// são feitas SEM p.mu; as slices de slots são publicadas por publishSlots após
-// o voice_answer.
-func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*slot, error) {
-	n := p.m.cfg.VoiceVideoSlots
-	k := p.m.cfg.VoiceAudioSlots
-	sa := p.m.cfg.VoiceScreenAudioSlots
+// allocateSlots cria os slots de envio nas m-lines deste offer em que o cliente
+// recebe (receiving), até o combinado para ele (receiveSlots). Um slot sem
+// m-line seria ocupado como os outros, e a voz ou o vídeo colocado nele nunca
+// chegaria. Um offer posterior com mais m-lines completa os que faltam.
+//
+// A ordem importa: o AddTrack do pion usa os transceivers na ordem das m-lines
+// do offer, então as primeiras m-lines de áudio ficam com o microfone dos
+// participantes e as seguintes com o áudio das transmissões. As chamadas
+// AddTrack são feitas SEM p.mu; os slots são publicados por publishSlots após o
+// voice_answer.
+func (p *Peer) allocateSlots(pc *webrtc.PeerConnection, receiving map[string]bool) (newSlots, error) {
+	p.mu.Lock()
+	haveVideo, haveAudio, haveScreenAudio := len(p.videoSlots), len(p.audioSlots), len(p.screenAudioSlots)
+	p.mu.Unlock()
+
+	videoLines, audioLines := 0, 0
+	for _, transceiver := range pc.GetTransceivers() {
+		if transceiver.Sender() != nil || !receiving[transceiver.Mid()] {
+			continue
+		}
+		if transceiver.Kind() == webrtc.RTPCodecTypeVideo {
+			videoLines++
+		} else {
+			audioLines++
+		}
+	}
+	video := min(p.receiveSlots.Video-haveVideo, videoLines)
+	audio := min(p.receiveSlots.Audio-haveAudio, audioLines)
+	screenAudio := min(p.receiveSlots.ScreenAudio-haveScreenAudio, audioLines-audio)
+
 	videoCodec := p.m.api.videoCodec.RTPCodecCapability
 	audioCodec := webrtc.RTPCodecCapability{
 		MimeType:  webrtc.MimeTypeOpus,
@@ -760,22 +778,49 @@ func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*sl
 		Channels:  2,
 	}
 
-	videoSlots := make([]*slot, 0, n)
-	for i := 0; i < n; i++ {
-		track, err := webrtc.NewTrackLocalStaticRTP(
-			videoCodec,
-			fmt.Sprintf("papo-video-%d", i),
-			"papo-video",
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
+	var (
+		slots newSlots
+		err   error
+	)
+	if slots.video, err = p.addSlots(pc, videoCodec, "papo-video", haveVideo, video); err != nil {
+		return newSlots{}, err
+	}
+	if slots.audio, err = p.addSlots(pc, audioCodec, "papo-audio", haveAudio, audio); err != nil {
+		return newSlots{}, err
+	}
+	if slots.screenAudio, err = p.addSlots(pc, audioCodec, "papo-screen-audio", haveScreenAudio, screenAudio); err != nil {
+		return newSlots{}, err
+	}
+	return slots, nil
+}
 
+// newSlots são os slots criados por um offer, ainda não publicados.
+type newSlots struct {
+	video, audio, screenAudio []*slot
+}
+
+func (n newSlots) empty() bool {
+	return len(n.video)+len(n.audio)+len(n.screenAudio) == 0
+}
+
+// addSlots cria count slots de uma faixa placeholder cada (D5), numerados a
+// partir de first.
+func (p *Peer) addSlots(
+	pc *webrtc.PeerConnection,
+	codec webrtc.RTPCodecCapability,
+	stream string,
+	first, count int,
+) ([]*slot, error) {
+	slots := make([]*slot, 0, max(count, 0))
+	for i := first; i < first+count; i++ {
+		track, err := webrtc.NewTrackLocalStaticRTP(codec, fmt.Sprintf("%s-%d", stream, i), stream)
+		if err != nil {
+			return nil, err
+		}
 		sender, err := pc.AddTrack(track)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, err
 		}
-
 		s := &slot{
 			peer:   p,
 			sender: sender,
@@ -783,62 +828,9 @@ func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*sl
 			ssrc:   senderSSRC(sender),
 		}
 		s.startRTCPFeedback()
-		videoSlots = append(videoSlots, s)
+		slots = append(slots, s)
 	}
-
-	audioSlots := make([]*slot, 0, k)
-	for i := 0; i < k; i++ {
-		track, err := webrtc.NewTrackLocalStaticRTP(
-			audioCodec,
-			fmt.Sprintf("papo-audio-%d", i),
-			"papo-audio",
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		sender, err := pc.AddTrack(track)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		s := &slot{
-			peer:   p,
-			sender: sender,
-			local:  track,
-			ssrc:   senderSSRC(sender),
-		}
-		s.startRTCPFeedback()
-		audioSlots = append(audioSlots, s)
-	}
-
-	screenAudioSlots := make([]*slot, 0, sa)
-	for i := 0; i < sa; i++ {
-		track, err := webrtc.NewTrackLocalStaticRTP(
-			audioCodec,
-			fmt.Sprintf("papo-screen-audio-%d", i),
-			"papo-screen-audio",
-		)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		sender, err := pc.AddTrack(track)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		s := &slot{
-			peer:   p,
-			sender: sender,
-			local:  track,
-			ssrc:   senderSSRC(sender),
-		}
-		s.startRTCPFeedback()
-		screenAudioSlots = append(screenAudioSlots, s)
-	}
-
-	return videoSlots, audioSlots, screenAudioSlots, nil
+	return slots, nil
 }
 
 func senderSSRC(sender *webrtc.RTPSender) uint32 {
@@ -851,15 +843,15 @@ func senderSSRC(sender *webrtc.RTPSender) uint32 {
 	return 0
 }
 
-func (p *Peer) publishSlots(videoSlots, audioSlots, screenAudioSlots []*slot) {
+func (p *Peer) publishSlots(slots newSlots) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
-	p.videoSlots = videoSlots
-	p.audioSlots = audioSlots
-	p.screenAudioSlots = screenAudioSlots
+	p.videoSlots = append(p.videoSlots, slots.video...)
+	p.audioSlots = append(p.audioSlots, slots.audio...)
+	p.screenAudioSlots = append(p.screenAudioSlots, slots.screenAudio...)
 	p.slotsReady = true
 
 	pending := make([]pendingVideoSubscription, 0, len(p.pendingVideoSubs))
