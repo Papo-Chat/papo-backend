@@ -595,7 +595,8 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 	// o que está ligado é publicado. A exceção é outra m-line já ter assumido o
 	// papel: a track dela não pode ser trocada pela atrasada.
 	role, known := p.midRole[mid]
-	if !known || (p.activeMidRole[mid] != role && hasRole(p.activeMidRole, role)) {
+	active, isActive := p.activeMidRole[mid]
+	if !known || ((!isActive || active != role) && hasRole(p.activeMidRole, role)) {
 		p.mu.Unlock()
 		return
 	}

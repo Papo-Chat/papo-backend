@@ -366,20 +366,26 @@ func TestTrackArrivingAfterTheStopIsKept(t *testing.T) {
 	}
 }
 
-// A track atrasada de uma m-line desligada não toma o lugar da câmera que já está
-// no ar em outra.
+// A track atrasada de uma m-line desligada não toma o lugar da câmera nem do
+// microfone que já está no ar em outra.
 func TestLateTrackDoesNotReplaceTheOneOnAir(t *testing.T) {
-	m, room, _ := slotRoom(t)
-	pub := cameraPublisher(t, m, room, "user-a")
-	defer pub.close()
-	pub.mu.Lock()
-	pub.midRole["1"], pub.midRole["7"] = roleCamera, roleCamera
-	onAir := pub.videoTrack
-	pub.mu.Unlock()
+	for kind, role := range map[string]trackRole{"video": roleCamera, "audio": roleAudio} {
+		t.Run(kind, func(t *testing.T) {
+			m, room, _ := slotRoom(t)
+			pub := cameraPublisher(t, m, room, "user-a")
+			defer pub.close()
+			onAir := &webrtc.TrackRemote{}
+			pub.mu.Lock()
+			pub.midRole["1"], pub.midRole["7"] = role, role
+			pub.activeMidRole = map[string]trackRole{"1": role}
+			pub.audioTrack, pub.videoTrack = onAir, onAir
+			pub.mu.Unlock()
 
-	pub.onIncomingTrack(&webrtc.TrackRemote{}, "7")
-	if pub.trackOfKind("video") != onAir {
-		t.Fatal("a track atrasada tirou do ar a câmera em uso")
+			pub.onIncomingTrack(&webrtc.TrackRemote{}, "7")
+			if pub.trackOfKind(kind) != onAir {
+				t.Fatal("a track atrasada tirou do ar a que estava em uso")
+			}
+		})
 	}
 }
 
