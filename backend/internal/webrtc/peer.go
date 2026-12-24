@@ -63,6 +63,7 @@ type Peer struct {
 	mu     sync.Mutex
 	pc     *webrtc.PeerConnection
 	closed bool
+	link   *downlink // criado com a PC; os forwarders guardam o seu
 
 	// signalingClient é o clientID da conexão que originou o signaling da PC
 	// (definido pelo voice_offer). voice_answer/ICE/erros de reneg vão só para
@@ -320,6 +321,7 @@ func (p *Peer) ensurePC() bool {
 	if err != nil {
 		return false
 	}
+	link := p.attachDownlink(pc)
 	p.setupPCEvents(pc)
 
 	p.mu.Lock()
@@ -329,6 +331,7 @@ func (p *Peer) ensurePC() bool {
 		return false
 	}
 	p.pc = pc
+	p.link = link
 	return true
 }
 
@@ -799,12 +802,14 @@ func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*sl
 			return nil, nil, nil, err
 		}
 
-		audioSlots = append(audioSlots, &slot{
+		s := &slot{
 			peer:   p,
 			sender: sender,
 			local:  track,
 			ssrc:   senderSSRC(sender),
-		})
+		}
+		s.startRTCPFeedback()
+		audioSlots = append(audioSlots, s)
 	}
 
 	screenAudioSlots := make([]*slot, 0, sa)
@@ -823,12 +828,14 @@ func (p *Peer) allocateSlots(pc *webrtc.PeerConnection) ([]*slot, []*slot, []*sl
 			return nil, nil, nil, err
 		}
 
-		screenAudioSlots = append(screenAudioSlots, &slot{
+		s := &slot{
 			peer:   p,
 			sender: sender,
 			local:  track,
 			ssrc:   senderSSRC(sender),
-		})
+		}
+		s.startRTCPFeedback()
+		screenAudioSlots = append(screenAudioSlots, s)
 	}
 
 	return videoSlots, audioSlots, screenAudioSlots, nil
@@ -1343,6 +1350,7 @@ func (p *Peer) videoRoutesLocked() []VoiceVideoRoute {
 			TrackID: s.local.ID(),
 			UserID:  s.owner.userID,
 			Kind:    s.kind,
+			Paused:  s.paused,
 		}
 		if s.fwd != nil && s.fwd.routeID != 0 {
 			route.RTPRouteID = s.fwd.routeID

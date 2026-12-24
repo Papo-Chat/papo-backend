@@ -1,12 +1,17 @@
 package webrtc
 
 import (
+	"encoding/binary"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v4"
 )
 
 // Um vídeo que ninguém assiste é lido assim mesmo: o que não é lido sai como
@@ -288,27 +293,35 @@ func TestLateKeyframeStartDoesNotEndTheWait(t *testing.T) {
 	}
 }
 
-// Cada ouvinte recebe a sua cópia das extensões RTP: os interceptors gravam nelas
-// o número TWCC da conexão de cada um.
+// As extensões RTP são divididas entre os ouvintes: numerar o envio de um não
+// muda o pacote dos outros nem o guardado para retransmissão.
 func TestListenersDoNotShareExtensions(t *testing.T) {
 	const id = 3
-	fan := newFanout(nil)
-	listeners := make([]*forwarder, 2)
-	for i := range listeners {
-		listeners[i] = &forwarder{kind: "audio", fanout: fan, ch: make(chan *rtp.Packet, 1), done: make(chan struct{})}
-		fan.subscribe(listeners[i])
+	info := &interceptor.StreamInfo{
+		MimeType:            webrtc.MimeTypeOpus,
+		RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{URI: sdp.TransportCCURI, ID: id}},
 	}
+	var sent []uint16
+	wire := interceptor.RTPWriterFunc(func(h *rtp.Header, _ []byte, _ interceptor.Attributes) (int, error) {
+		sent = append(sent, binary.BigEndian.Uint16(h.GetExtension(id)))
+		return 0, nil
+	})
+	first, second := newDownlink(), newDownlink()
+	second.nextSeq = 900
 	pkt := &rtp.Packet{Header: rtp.Header{Version: 2}}
-	if err := pkt.SetExtension(id, []byte{0, 0}); err != nil {
+	if err := pkt.SetExtension(id, []byte{0xAB, 0xCD}); err != nil {
 		t.Fatalf("SetExtension: %v", err)
 	}
-	fan.distribute(pkt)
-	first, second := <-listeners[0].ch, <-listeners[1].ch
-	if err := first.SetExtension(id, []byte{0, 9}); err != nil {
-		t.Fatalf("SetExtension: %v", err)
+	for _, d := range []*downlink{first, second, first} { // o terceiro é uma retransmissão
+		if _, err := d.BindLocalStream(info, wire).Write(&pkt.Header, nil, nil); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
 	}
-	if got := second.GetExtension(id); got[1] != 0 {
-		t.Fatalf("um ouvinte recebeu o número TWCC do outro: %v", got)
+	if want := []uint16{0, 900, 1}; !slices.Equal(sent, want) {
+		t.Fatalf("números TWCC enviados: %v, esperado %v", sent, want)
+	}
+	if got := pkt.GetExtension(id); got[0] != 0xAB || got[1] != 0xCD {
+		t.Fatalf("a numeração de um ouvinte mudou o pacote dos outros: %v", got)
 	}
 }
 
