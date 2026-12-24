@@ -549,6 +549,7 @@ func (r *Room) addPeer(userID, clientID string) error {
 			VideoCodec:     r.m.cfg.VoiceVideoCodec,
 			Members:        members,
 			ActiveSpeakers: r.currentTopK(),
+			ReceiveSlots:   defaultReceiveSlots(r.m.cfg),
 		})
 	}
 	r.m.broadcastVoice(r.channelID, VoiceStateUpdate{

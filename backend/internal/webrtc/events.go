@@ -50,6 +50,7 @@ type VoiceJoined struct {
 	VideoCodec     string              `json:"video_codec"`
 	Members        []models.VoiceState `json:"members"`
 	ActiveSpeakers []string            `json:"active_speakers"`
+	ReceiveSlots   ReceiveSlots        `json:"receive_slots"`
 }
 
 // VoiceAnswer é a resposta SDP a um voice_offer do cliente (unicast).

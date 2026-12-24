@@ -1,7 +1,9 @@
 package webrtc
 
 import (
+	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -386,5 +388,25 @@ func TestOnlyUsefulCandidatesCount(t *testing.T) {
 	h.m.cfg.VoiceSignalRateBurst = 200
 	if got := h.m.limiterFor("outro").ice.Burst(); got != 200 {
 		t.Fatalf("VOICE_SIGNAL_RATE_BURST=200 deixa a rajada de candidates em %d", got)
+	}
+}
+
+// O voice_joined diz quantas faixas o servidor envia, antes do primeiro offer.
+// O zero também vai: significa desligado, não desconhecido.
+func TestVoiceJoinedAnnouncesSlots(t *testing.T) {
+	h := newVoiceTestHarness(t)
+	h.m.cfg.VoiceVideoSlots, h.m.cfg.VoiceAudioSlots, h.m.cfg.VoiceScreenAudioSlots = 5, 7, 0
+	joined := make(chan any, 8)
+	h.m.signaler.SendToClient = func(_ string, event any) { joined <- event }
+	if err := h.m.Join(h.channel, "user-a", "conn-a"); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	raw, err := json.Marshal(<-joined)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if want := `"receive_slots":{"video":5,"audio":7,"screen_audio":0}`; !strings.Contains(string(raw), want) {
+		t.Fatalf("voice_joined = %s, esperado conter %s", raw, want)
 	}
 }
