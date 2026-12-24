@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"papo/internal/services"
@@ -69,6 +70,8 @@ type Client struct {
 	// esperando (ver answers).
 	heardMu sync.Mutex
 	heard   chan struct{}
+	// handling: o ReadPump está tratando um evento, e não lê nada enquanto isso.
+	handling atomic.Bool
 }
 
 // NewClient cria um Client com canal de envio bufferizado.
@@ -213,7 +216,9 @@ func (c *Client) ReadPump() {
 			return
 		}
 		c.noteHeard()
+		c.handling.Store(true)
 		c.handle(message)
+		c.handling.Store(false)
 	}
 }
 
@@ -226,7 +231,9 @@ func (c *Client) noteHeard() {
 	}
 }
 
-// answers manda um ping e diz se algo chegou da conexão em até wait.
+// answers manda um ping e diz se algo chegou da conexão em até wait. Com um evento
+// dela ainda em tratamento, que pode esperar o banco por segundos, ninguém leria a
+// resposta: ela conta como viva, já que o evento acabou de chegar.
 func (c *Client) answers(wait time.Duration) bool {
 	c.heardMu.Lock()
 	if c.heard == nil {
@@ -237,13 +244,13 @@ func (c *Client) answers(wait time.Duration) bool {
 
 	deadline := time.Now().Add(wait)
 	if err := c.conn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
-		return false
+		return c.handling.Load()
 	}
 	select {
 	case <-heard:
 		return true
 	case <-time.After(time.Until(deadline)):
-		return false
+		return c.handling.Load()
 	}
 }
 

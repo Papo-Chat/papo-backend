@@ -21,6 +21,12 @@ import (
 // cada teste de voz cria o seu e o derruba no cleanup.
 func setupVoiceManager(t *testing.T, hub *Hub) *webrtc.Manager {
 	t.Helper()
+	return setupVoiceManagerAsking(t, hub, hub.ClientAnswers)
+}
+
+// setupVoiceManagerAsking troca o jeito de saber se uma conexão responde.
+func setupVoiceManagerAsking(t *testing.T, hub *Hub, clientAnswers func(string) bool) *webrtc.Manager {
+	t.Helper()
 	cfg := &config.Config{
 		VoiceVideoCodec:         "vp8",
 		VoiceVideoSlots:         6,
@@ -36,7 +42,7 @@ func setupVoiceManager(t *testing.T, hub *Hub) *webrtc.Manager {
 	m := webrtc.NewManager(cfg, webrtc.Signaler{
 		SendToUser:    hub.SendToUser,
 		SendToClient:  hub.SendToClient,
-		ClientAnswers: hub.ClientAnswers,
+		ClientAnswers: clientAnswers,
 		BroadcastToUsers: func(allowed map[string]bool, event any) {
 			hub.BroadcastToUsers(event, allowed)
 		},
@@ -345,5 +351,36 @@ func TestLosingConnectVoiceEndsTheCall(t *testing.T) {
 				t.Fatal("quem ainda podia ficar também saiu da call")
 			}
 		})
+	}
+}
+
+// Uma conexão com um evento ainda em tratamento não lê o pong, mas está viva.
+func TestConnectionBusyWithAnEventIsAlive(t *testing.T) {
+	owner := newTestUser(t)
+	_, channel := newVoiceTestServerChannel(t, &owner.ID)
+	user := newTestUser(t)
+	hub := newWSHub(t)
+	srv := newWSTestServer(t, hub, nil)
+	asked, release := make(chan struct{}), make(chan struct{})
+	setupVoiceManagerAsking(t, hub, func(string) bool {
+		close(asked)
+		<-release
+		return true
+	})
+	join := `{"type":"voice_join","channel_id":"` + channel.ID + `"}`
+	first := srv.dial(t, user.ID)
+	sendRaw(t, first, join)
+	readVoiceEvent(t, first, "voice_joined")
+
+	// O voice_join de busy fica parado no servidor, esperando a resposta de first.
+	busy := srv.dial(t, user.ID)
+	sendRaw(t, busy, join)
+	<-asked
+	defer close(release)
+	if !hub.ClientAnswers(srv.clientAt(t, 1).clientID) {
+		t.Fatal("a conexão ocupada foi dada como morta")
+	}
+	if hub.clientCount() != 2 {
+		t.Fatal("a conexão ocupada foi encerrada")
 	}
 }
