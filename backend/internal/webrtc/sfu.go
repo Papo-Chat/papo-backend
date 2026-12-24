@@ -67,12 +67,8 @@ func (s *slot) assignWithFanout(
 	// que já foi traduzido ainda pode sair, mas leva o CSRC da época anterior.
 	s.translator.begin(s.fwd)
 
-	// Para vídeo/screen, o fanout é criado de forma lazy. Inscreva e inicie o
-	// forwarder ANTES de liberar o reader da TrackRemote; assim o keyframe
-	// inicial não pode ser consumido pelo SFU sem nenhum subscriber conectado.
 	fanout.subscribe(s.fwd)
 	s.fwd.start()
-	fanout.start()
 }
 
 // release para de forwardar (slot fica vazio — sem pacotes, D5). O
@@ -322,10 +318,7 @@ func newFanout(track *webrtc.TrackRemote) *fanout {
 	return f
 }
 
-// start inicia o reader único da track uma única vez. Para áudio ele começa
-// imediatamente; para vídeo/screen apenas depois que o primeiro forwarder já
-// foi inscrito, evitando perder o keyframe inicial, ou quando a publicação
-// para (ver republish.go).
+// start inicia o reader único da track uma única vez (ver Peer.fanoutFor).
 func (f *fanout) start() {
 	f.startOnce.Do(func() {
 		go f.readLoop()

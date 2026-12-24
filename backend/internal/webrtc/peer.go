@@ -426,7 +426,6 @@ func (p *Peer) handleOffer(
 	} {
 		if stopped {
 			p.bumpPublishEpoch(kind)
-			p.drainStopped(kind)
 		}
 	}
 	for _, kind := range restarted {
@@ -625,18 +624,18 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		// sem subscribers, senão scores/top-K nunca nascem.
 		_ = p.fanoutFor("audio", track)
 	case roleCamera:
+		_ = p.fanoutFor("video", track)
 		// Só anuncia camera_on depois que a track está armazenada e portanto
 		// Subscribe(video) já pode passar em hasActiveTrack.
 		p.room.setPublishedKind(p, "video", true)
 		p.room.rebindPublishedTrack(p, "video", track)
 	case roleScreen:
+		_ = p.fanoutFor("screen", track)
 		// Mesmo contrato para screen share: o evento de estado passa a ser um
 		// sinal de "track pronta", não apenas intenção de publicar.
 		p.room.setPublishedKind(p, "screen", true)
 		p.room.rebindPublishedTrack(p, "screen", track)
 	case roleScreenAudio:
-		// O reader começa já: sem ele os pacotes ficariam acumulando no
-		// receiver enquanto ninguém assina o áudio da transmissão.
 		_ = p.fanoutFor("screen_audio", track)
 		p.room.setPublishedKind(p, "screen_audio", true)
 		p.room.rebindPublishedTrack(p, "screen_audio", track)
@@ -911,13 +910,12 @@ func (p *Peer) fanoutFor(kind string, track *webrtc.TrackRemote) *fanout {
 	f := newFanout(track)
 	p.fanouts[kind] = f
 
-	// Áudio precisa ser lido mesmo sem subscribers para alimentar active
-	// speaker; o áudio da tela também começa já, para não acumular pacotes
-	// enquanto ninguém assina. Vídeo/screen ficam lazy até assignWithFanout(),
-	// para não consumir o keyframe inicial antes do subscriber estar conectado.
-	if !isVideoKind(kind) {
-		f.start()
-	}
+	// Toda track é lida desde que chega, mesmo sem subscribers. O active speaker
+	// depende disso no áudio, e os interceptors do pion só veem o que é lido: os
+	// pacotes de um vídeo que ninguém assiste sairiam no feedback TWCC como
+	// perdidos e derrubariam a estimativa de banda do publisher. Quem assina
+	// depois recebe um keyframe novo, pedido por assignSlot e pelo forwarder.
+	f.start()
 
 	return f
 }
