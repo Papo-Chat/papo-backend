@@ -25,6 +25,10 @@ const (
 	pingPeriod = (pongWait * 9) / 10
 	// maxMessageSize é o limite de tamanho de um evento inbound (JSON pequeno).
 	maxMessageSize = 128 * 1024
+	// answerWait é quanto uma conexão tem para responder quando outra do mesmo
+	// usuário quer o lugar dela na call (Hub.ClientAnswers). Bem menos que o
+	// pongWait, que é o tempo que quem caiu passaria sem conseguir voltar.
+	answerWait = 3 * time.Second
 	// typingCheckTimeout é o tempo máximo da checagem de permissão de canal
 	// de um evento de typing.
 	typingCheckTimeout = 5 * time.Second
@@ -60,6 +64,11 @@ type Client struct {
 
 	activityMu     sync.RWMutex
 	lastActivityAt time.Time
+
+	// heard é fechado quando chega qualquer coisa da conexão. Nil sem ninguém
+	// esperando (ver answers).
+	heardMu sync.Mutex
+	heard   chan struct{}
 }
 
 // NewClient cria um Client com canal de envio bufferizado.
@@ -190,6 +199,7 @@ func (c *Client) ReadPump() {
 	c.conn.SetReadLimit(maxMessageSize)
 	c.conn.SetReadDeadline(time.Now().Add(pongWait))
 	c.conn.SetPongHandler(func(string) error {
+		c.noteHeard()
 		c.conn.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
@@ -202,7 +212,38 @@ func (c *Client) ReadPump() {
 			}
 			return
 		}
+		c.noteHeard()
 		c.handle(message)
+	}
+}
+
+func (c *Client) noteHeard() {
+	c.heardMu.Lock()
+	defer c.heardMu.Unlock()
+	if c.heard != nil {
+		close(c.heard)
+		c.heard = nil
+	}
+}
+
+// answers manda um ping e diz se algo chegou da conexão em até wait.
+func (c *Client) answers(wait time.Duration) bool {
+	c.heardMu.Lock()
+	if c.heard == nil {
+		c.heard = make(chan struct{})
+	}
+	heard := c.heard
+	c.heardMu.Unlock()
+
+	deadline := time.Now().Add(wait)
+	if err := c.conn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
+		return false
+	}
+	select {
+	case <-heard:
+		return true
+	case <-time.After(time.Until(deadline)):
+		return false
 	}
 }
 

@@ -34,8 +34,9 @@ func setupVoiceManager(t *testing.T, hub *Hub) *webrtc.Manager {
 		VoiceSubscribeRateBurst: 100,
 	}
 	m := webrtc.NewManager(cfg, webrtc.Signaler{
-		SendToUser:   hub.SendToUser,
-		SendToClient: hub.SendToClient,
+		SendToUser:    hub.SendToUser,
+		SendToClient:  hub.SendToClient,
+		ClientAnswers: hub.ClientAnswers,
 		BroadcastToUsers: func(allowed map[string]bool, event any) {
 			hub.BroadcastToUsers(event, allowed)
 		},
@@ -204,5 +205,73 @@ func TestVoiceJoinSuccess(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("voice_joined não contém o usuário %s: %+v", user.ID, event.Members)
+	}
+}
+
+// Quem troca de rede volta por outra conexão enquanto a antiga ainda parece aberta.
+// Ela não responde mais: o voice_join novo toma o lugar dela na call em segundos.
+func TestVoiceJoinReplacesADeadConnection(t *testing.T) {
+	owner := newTestUser(t)
+	_, channel := newVoiceTestServerChannel(t, &owner.ID)
+	user := newTestUser(t)
+	hub := newWSHub(t)
+	srv := newWSTestServer(t, hub, nil)
+	setupVoiceManager(t, hub)
+	join := `{"type":"voice_join","channel_id":"` + channel.ID + `"}`
+
+	dead := srv.dial(t, user.ID)
+	sendRaw(t, dead, join)
+	readVoiceEvent(t, dead, "voice_joined")
+	// Daqui em diante ninguém lê dead, e o gorilla só responde a pings ao ler.
+
+	back := srv.dial(t, user.ID)
+	start := time.Now()
+	sendRaw(t, back, join)
+	readVoiceEvent(t, back, "voice_joined")
+	if took := time.Since(start); took > answerWait+2*time.Second {
+		t.Fatalf("a volta levou %v", took)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for hub.clientCount() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d conexões registradas, esperado só a nova", hub.clientCount())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := webrtc.GetManager().UserVoiceChannels(user.ID); len(got) != 1 {
+		t.Fatalf("a saída da conexão antiga tirou a nova da call: %v", got)
+	}
+}
+
+// Um segundo aparelho não derruba o que está em uso.
+func TestVoiceJoinRefusedWhileTheOtherConnectionAnswers(t *testing.T) {
+	owner := newTestUser(t)
+	_, channel := newVoiceTestServerChannel(t, &owner.ID)
+	user := newTestUser(t)
+	hub := newWSHub(t)
+	srv := newWSTestServer(t, hub, nil)
+	setupVoiceManager(t, hub)
+	join := `{"type":"voice_join","channel_id":"` + channel.ID + `"}`
+
+	inUse := srv.dial(t, user.ID)
+	sendRaw(t, inUse, join)
+	readVoiceEvent(t, inUse, "voice_joined")
+	inUse.SetReadDeadline(time.Time{})
+	go func() {
+		for {
+			if _, _, err := inUse.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	other := srv.dial(t, user.ID)
+	sendRaw(t, other, join)
+	event := readVoiceEvent(t, other, "error")
+	if event.Code == nil || *event.Code != "voice-already-in-room" {
+		t.Fatalf("erro = %+v, esperado voice-already-in-room", event)
+	}
+	if hub.clientCount() != 2 {
+		t.Fatal("a conexão em uso foi encerrada")
 	}
 }

@@ -296,3 +296,53 @@ func TestSignalingWaitsForVoiceJoined(t *testing.T) {
 		t.Fatalf("eventos = %+v, esperado voice_joined antes da resposta", events)
 	}
 }
+
+// Só a conexão que não responde perde o lugar, e quem a substitui vê o voice_leave
+// dela antes do próprio voice_joined.
+func TestRejoinReplacesOnlyADeadConnection(t *testing.T) {
+	m, room, log := eventRoom(t)
+	alive := true
+	var asked []string
+	m.signaler.ClientAnswers = func(clientID string) bool {
+		asked = append(asked, clientID)
+		return alive
+	}
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); !errors.Is(err, ErrVoiceAlreadyInRoom) || len(asked) != 0 {
+		t.Fatalf("a própria conexão entrou de novo: %v (perguntou a %v)", err, asked)
+	}
+	if err := m.Join("ch", "u", "conn-2", ReceiveSlotsRequest{}); !errors.Is(err, ErrVoiceAlreadyInRoom) {
+		t.Fatalf("Join com a outra conexão viva: %v", err)
+	}
+	if !slices.Equal(asked, []string{"conn"}) {
+		t.Fatalf("perguntou a %v, esperado conn", asked)
+	}
+
+	alive = false
+	old := room.peer("u")
+	if err := m.Join("ch", "u", "conn-2", ReceiveSlotsRequest{}); err != nil {
+		t.Fatalf("Join com a outra conexão morta: %v", err)
+	}
+	settle(t, room)
+	events := log.take()
+	leave, isLeave := events[0].(VoiceLeave)
+	_, isJoined := events[1].(VoiceJoined)
+	if !isLeave || leave.PeerID != old.id || !isJoined {
+		t.Fatalf("eventos = %+v, esperado o voice_leave antigo e o voice_joined novo", events)
+	}
+	if !room.peer("u").ownsClient("conn-2") {
+		t.Fatal("a conexão nova não ficou dona da call")
+	}
+}
+
+// Com uma sala por usuário, a conexão morta em outro canal também não segura.
+func TestDeadConnectionInAnotherChannelIsReplaced(t *testing.T) {
+	m, room, _ := eventRoom(t)
+	m.signaler.ClientAnswers = func(string) bool { return false }
+	if err := m.Join("ch-2", "u", "conn-2", ReceiveSlotsRequest{}); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	settle(t, m.getRoom("ch-2"))
+	if room.hasPeer("u") {
+		t.Fatal("o usuário ficou nas duas salas")
+	}
+}

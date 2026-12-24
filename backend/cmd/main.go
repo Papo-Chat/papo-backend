@@ -91,6 +91,7 @@ func main() {
 	voiceMgr := webrtc.NewManager(cfg, webrtc.Signaler{
 		SendToUser:       hub.SendToUser,
 		SendToClient:     hub.SendToClient,
+		ClientAnswers:    hub.ClientAnswers,
 		BroadcastToUsers: func(allowed map[string]bool, event any) { hub.BroadcastToUsers(event, allowed) },
 		VoiceAudience: func(channelID string) (map[string]bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

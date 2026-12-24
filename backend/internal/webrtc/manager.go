@@ -65,6 +65,9 @@ type Signaler struct {
 	// signaling WebRTC (answer/ICE/erros), que pertence à conexão que originou
 	// — não pode vazar para outras abas/dispositivos do mesmo usuário.
 	SendToClient func(clientID string, event any)
+	// ClientAnswers diz se a conexão ainda responde. Pode levar alguns segundos.
+	// Nil: toda conexão registrada conta como viva.
+	ClientAnswers func(clientID string) bool
 	// BroadcastToUsers envia somente aos clientes cujo usuário está em allowed.
 	BroadcastToUsers func(allowed map[string]bool, event any)
 	// VoiceAudience retorna os usuários online autorizados a escutar os
@@ -296,7 +299,11 @@ func (m *Manager) Join(channelID, userID, clientID string, want ReceiveSlotsRequ
 	if err := m.checkSignal(userID); err != nil {
 		return err
 	}
-	if err := m.reserveUserRoom(userID, channelID); err != nil {
+	err := m.reserveUserRoom(userID, channelID)
+	if errors.Is(err, ErrVoiceAlreadyInRoom) && m.removeDeadSessions(userID, clientID) {
+		err = m.reserveUserRoom(userID, channelID)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -320,6 +327,33 @@ func (m *Manager) Join(channelID, userID, clientID string, want ReceiveSlotsRequ
 		}
 		return nil
 	}
+}
+
+// removeDeadSessions tira da call as entradas do usuário cuja conexão não responde
+// mais e diz se tirou alguma. Quem troca de rede volta por outra conexão enquanto a
+// antiga ainda parece aberta, e ficaria sem entrar até o ICE dela falhar, uns 30 s
+// depois. Uma conexão que responde é outro aparelho em uso: ela fica.
+func (m *Manager) removeDeadSessions(userID, clientID string) bool {
+	if m.signaler.ClientAnswers == nil {
+		return false
+	}
+	removed := false
+	for _, channelID := range m.UserVoiceChannels(userID) {
+		room := m.getRoom(channelID)
+		if room == nil {
+			continue
+		}
+		peer := room.peer(userID)
+		if peer == nil {
+			continue
+		}
+		if owner := peer.ownerClientID(); owner == clientID || m.signaler.ClientAnswers(owner) {
+			continue
+		}
+		room.removePeer(peer)
+		removed = true
+	}
+	return removed
 }
 
 func (m *Manager) clientPeer(channelID, userID, clientID string) (*Room, *Peer, error) {
