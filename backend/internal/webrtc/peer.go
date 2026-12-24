@@ -406,7 +406,7 @@ func (p *Peer) handleOffer(
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  sdp,
+		SDP:  withoutSimulcast(sdp),
 	}); err != nil {
 		// Não deixe um SDP rejeitado contaminar o estado.
 		p.mu.Lock()
