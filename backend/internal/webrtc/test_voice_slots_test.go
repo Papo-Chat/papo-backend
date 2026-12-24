@@ -39,10 +39,16 @@ func TestPendingSubscriptionDiesWithPublisher(t *testing.T) {
 	if err := h.m.Subscribe(h.channel, b.userID, b.clientID, a.userID, kind.kind); err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
+	viewer := h.m.getRoom(h.channel).peer(b.userID)
 	h.m.ClientOffline(a.userID, a.clientID)
+	viewer.mu.Lock()
+	pending := len(viewer.pendingVideoSubs)
+	viewer.mu.Unlock()
+	if pending != 0 {
+		t.Fatal("a assinatura pendente sobreviveu à saída do publisher")
+	}
 	b.negotiate()
 
-	viewer := h.m.getRoom(h.channel).peer(b.userID)
 	deadline := time.Now().Add(5 * time.Second)
 	for freeVideoSlots(viewer) != 1 {
 		if time.Now().After(deadline) {
@@ -71,12 +77,179 @@ func TestSubscribeRacingPublisherLeave(t *testing.T) {
 		t.Fatal("o slot ficou preso ao publisher que está saindo")
 	}
 
+	track := pub.trackOfKind(kind.kind)
 	pub.close()
+	if pub.fanoutFor(kind.kind, track) != nil {
+		t.Fatal("um peer fechado criou um reader novo")
+	}
 	if err := sub.subscribeTrack(pub, kind.kind); !errors.Is(err, ErrVoiceNotFound) {
 		t.Fatalf("subscribe a um peer fechado: %v, esperado ErrVoiceNotFound", err)
 	}
 	if freeVideoSlots(sub) != 1 {
 		t.Fatal("o slot ficou preso a um peer fechado")
+	}
+}
+
+// slotRoom monta uma sala sem ticker com um assinante de um slot de vídeo e um de
+// áudio, ainda não publicados.
+func slotRoom(t *testing.T) (*Manager, *Room, *Peer) {
+	t.Helper()
+	m := testManager(t, nil)
+	m.signaler.SendToClient = func(string, any) {}
+	room := &Room{
+		m: m, channelID: "voice-channel", peers: make(map[string]*Peer), scores: make(map[string]float64),
+		lastAudioActivity: make(map[string]time.Time), tickerStop: make(chan struct{}),
+	}
+	sub := newPeer(m, room, "sub", "sub-client")
+	t.Cleanup(sub.close)
+	room.peers["sub"] = sub
+	return m, room, sub
+}
+
+// Quem saiu e entrou de novo é outro peer: o slot não pode ficar com o antigo, e
+// quem cancela a assinatura cancela a do usuário, não a de uma entrada dele.
+func TestSlotsFollowTheUserAcrossRejoins(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	sub.publishSlots([]*slot{{peer: sub, local: mustVideoTrack(t, "papo-video-0")}}, nil, nil)
+	old := cameraPublisher(t, m, room, "user-a")
+	defer old.close()
+	if err := sub.assignSlot(old, "video"); err != nil {
+		t.Fatalf("assignSlot: %v", err)
+	}
+	again := cameraPublisher(t, m, room, "user-a")
+	defer again.close()
+
+	sub.releaseSlot("user-a", "video")
+	if freeVideoSlots(sub) != 1 {
+		t.Fatal("track_unsubscribe não liberou o slot da entrada anterior")
+	}
+	if err := sub.assignSlot(old, "video"); !errors.Is(err, ErrVoiceNotFound) || freeVideoSlots(sub) != 1 {
+		t.Fatalf("a entrada anterior ocupou o slot (%v)", err)
+	}
+}
+
+// Uma assinatura cancelada antes do primeiro offer não ocupa slot.
+func TestCancelledPendingSubscriptionTakesNoSlot(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	pub := cameraPublisher(t, m, room, "user-a")
+	defer pub.close()
+	if err := sub.subscribeTrack(pub, "video"); err != nil {
+		t.Fatalf("subscribeTrack: %v", err)
+	}
+	sub.releaseSlot(pub.userID, "video")
+	sub.publishSlots([]*slot{{peer: sub, local: mustVideoTrack(t, "papo-video-0")}}, nil, nil)
+	if freeVideoSlots(sub) != 1 {
+		t.Fatal("a assinatura cancelada ocupou o slot")
+	}
+}
+
+// speakerIn acrescenta à sala alguém desmutado; track nil é microfone que ainda
+// não chegou.
+func speakerIn(t *testing.T, m *Manager, room *Room, userID string, track *webrtc.TrackRemote) *Peer {
+	t.Helper()
+	pub := newPeer(m, room, userID, userID+"-client")
+	t.Cleanup(pub.close)
+	pub.mu.Lock()
+	pub.muted = false
+	pub.audioMID = "0"
+	pub.activeMidRole["0"] = roleAudio
+	if track != nil {
+		pub.setTestMicrophone(track)
+	}
+	pub.mu.Unlock()
+	room.mu.Lock()
+	room.peers[userID] = pub
+	room.mu.Unlock()
+	return pub
+}
+
+// setTestMicrophone troca a faixa do microfone como onIncomingTrack, com um
+// reader que não lê. O caller segura p.mu.
+func (p *Peer) setTestMicrophone(track *webrtc.TrackRemote) {
+	p.audioTrack = track
+	if old := p.fanouts["audio"]; old != nil {
+		old.destroy()
+	}
+	p.fanouts["audio"] = startedFanout(track)
+}
+
+// Quem entra ouve quem já fala, e um microfone novo é ouvido, sem esperar o tick.
+func TestVoiceIsRoutedWithoutWaitingForTheTick(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	first := speakerIn(t, m, room, "user-a", &webrtc.TrackRemote{})
+	sub.publishSlots(nil, []*slot{
+		{peer: sub, local: mustAudioTrack(t, "papo-audio-0")},
+		{peer: sub, local: mustAudioTrack(t, "papo-audio-1")},
+	}, nil)
+	if !hears(sub, first) {
+		t.Fatal("quem entrou não ouve quem já falava até o próximo tick")
+	}
+
+	late, track := speakerIn(t, m, room, "user-b", nil), &webrtc.TrackRemote{}
+	late.mu.Lock()
+	late.fanouts["audio"] = startedFanout(track)
+	late.mu.Unlock()
+	late.onIncomingTrack(track, "0")
+	if !hears(sub, late) {
+		t.Fatal("o microfone que chegou não é ouvido até o próximo tick")
+	}
+}
+
+// Ao desmutar, a voz não espera o banco dizer quem deve ser avisado.
+func TestUnmuteRoutesBeforeLookingUpTheAudience(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	sub.publishSlots(nil, []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}}, nil)
+	pub := speakerIn(t, m, room, "user-a", &webrtc.TrackRemote{})
+	pub.mu.Lock()
+	pub.muted = true
+	pub.mu.Unlock()
+
+	routed := false
+	m.signaler.VoiceAudience = func(string) map[string]bool {
+		routed = hears(sub, pub)
+		return nil
+	}
+	room.setMuted("user-a", false)
+	if !routed {
+		t.Fatal("a voz esperou a consulta da audiência")
+	}
+}
+
+// Um cálculo feito antes de o microfone ser trocado não destrói o reader novo:
+// todos os que já ouviam a faixa nova ficariam sem som.
+func TestStaleAudioSyncKeepsTheNewMicrophone(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	sub.publishSlots(nil, []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}}, nil)
+	pub := speakerIn(t, m, room, "user-a", &webrtc.TrackRemote{})
+
+	room.mu.Lock()
+	stale := room.audioSyncsLocked(room.audioViewsLocked(), time.Now())
+	room.mu.Unlock()
+	pub.mu.Lock()
+	pub.setTestMicrophone(&webrtc.TrackRemote{})
+	current := pub.fanouts["audio"]
+	pub.mu.Unlock()
+	room.syncAudio()
+	for _, s := range stale {
+		s.apply()
+	}
+
+	pub.mu.Lock()
+	kept := pub.fanouts["audio"] == current
+	pub.mu.Unlock()
+	if !kept {
+		t.Fatal("o cálculo antigo trocou o reader do microfone novo")
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	fwd := sub.audioSlots[0].fwd
+	if fwd == nil || fwd.fanout != current {
+		t.Fatal("o slot não recebe o microfone novo")
+	}
+	select {
+	case <-fwd.done:
+		t.Fatal("o forwarder do microfone novo foi encerrado")
+	default:
 	}
 }
 
@@ -169,90 +342,6 @@ func TestLeaveIsNeverRateLimited(t *testing.T) {
 	}
 	if h.m.getRoom(h.channel).hasPeer(a.userID) {
 		t.Fatal("o usuário continuou na sala depois de sair")
-	}
-}
-
-// slotRoom monta uma sala sem ticker com um assinante de um slot de vídeo e um de
-// áudio, ainda não publicados.
-func slotRoom(t *testing.T) (*Manager, *Room, *Peer) {
-	t.Helper()
-	m := testManager(t, nil)
-	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{
-		m: m, channelID: "voice-channel", peers: make(map[string]*Peer), scores: make(map[string]float64),
-		lastAudioActivity: make(map[string]time.Time), tickerStop: make(chan struct{}),
-	}
-	sub := newPeer(m, room, "sub", "sub-client")
-	t.Cleanup(sub.close)
-	room.peers["sub"] = sub
-	return m, room, sub
-}
-
-// speakerIn acrescenta à sala alguém desmutado; track nil é microfone que ainda
-// não chegou.
-func speakerIn(t *testing.T, m *Manager, room *Room, userID string, track *webrtc.TrackRemote) *Peer {
-	t.Helper()
-	pub := newPeer(m, room, userID, userID+"-client")
-	t.Cleanup(pub.close)
-	pub.mu.Lock()
-	pub.muted = false
-	pub.audioMID = "0"
-	pub.activeMidRole["0"] = roleAudio
-	if track != nil {
-		pub.setTestMicrophone(track)
-	}
-	pub.mu.Unlock()
-	room.mu.Lock()
-	room.peers[userID] = pub
-	room.mu.Unlock()
-	return pub
-}
-
-// setTestMicrophone troca a faixa do microfone como onIncomingTrack, com um
-// reader que não lê. O caller segura p.mu.
-func (p *Peer) setTestMicrophone(track *webrtc.TrackRemote) {
-	p.audioTrack = track
-	if old := p.fanouts["audio"]; old != nil {
-		old.destroy()
-	}
-	p.fanouts["audio"] = startedFanout(track)
-}
-
-// Um cálculo feito antes de o microfone ser trocado não destrói o reader novo:
-// todos os que já ouviam a faixa nova ficariam sem som.
-func TestStaleAudioSyncKeepsTheNewMicrophone(t *testing.T) {
-	m, room, sub := slotRoom(t)
-	sub.publishSlots(nil, []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}}, nil)
-	pub := speakerIn(t, m, room, "user-a", &webrtc.TrackRemote{})
-
-	room.mu.Lock()
-	stale := room.audioSyncsLocked(room.audioViewsLocked(), time.Now())
-	room.mu.Unlock()
-	pub.mu.Lock()
-	pub.setTestMicrophone(&webrtc.TrackRemote{})
-	current := pub.fanouts["audio"]
-	pub.mu.Unlock()
-	room.syncAudio()
-	for _, s := range stale {
-		s.apply()
-	}
-
-	pub.mu.Lock()
-	kept := pub.fanouts["audio"] == current
-	pub.mu.Unlock()
-	if !kept {
-		t.Fatal("o cálculo antigo trocou o reader do microfone novo")
-	}
-	sub.mu.Lock()
-	defer sub.mu.Unlock()
-	fwd := sub.audioSlots[0].fwd
-	if fwd == nil || fwd.fanout != current {
-		t.Fatal("o slot não recebe o microfone novo")
-	}
-	select {
-	case <-fwd.done:
-		t.Fatal("o forwarder do microfone novo foi encerrado")
-	default:
 	}
 }
 

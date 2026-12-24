@@ -28,7 +28,7 @@ func TestReceiverReportsCarryLastSenderReport(t *testing.T) {
 	waitForConnected(t, a.pc)
 	h.speak(a, nil)
 
-	withLSR := make(chan struct{}, 1)
+	reports := make(chan uint32, 64)
 	sender := a.pc.GetSenders()[0]
 	go func() {
 		for {
@@ -42,20 +42,26 @@ func TestReceiverReportsCarryLastSenderReport(t *testing.T) {
 					continue
 				}
 				for _, r := range report.Reports {
-					if r.LastSenderReport != 0 {
-						select {
-						case withLSR <- struct{}{}:
-						default:
-						}
+					select {
+					case reports <- r.LastSenderReport:
+					default:
 					}
 				}
 			}
 		}
 	}()
-	select {
-	case <-withLSR:
-	case <-time.After(6 * time.Second):
-		t.Fatal("nenhum receiver report com LSR: o publisher não mede o RTT")
+	// Dois valores: um só não mostraria uma leitura que parou no primeiro.
+	seen := make(map[uint32]bool)
+	timeout := time.After(8 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case lsr := <-reports:
+			if lsr != 0 {
+				seen[lsr] = true
+			}
+		case <-timeout:
+			t.Fatalf("%d sender reports refletidos: o publisher não mede o RTT", len(seen))
+		}
 	}
 }
 
@@ -70,7 +76,7 @@ func TestLateRetransmissionIsAccepted(t *testing.T) {
 	pub := publish(t, a, kind)
 	a.negotiate()
 
-	const lost, last = 50, 400
+	const lost, last = 50, 1000
 	pub.write(1, freshMarker)
 	h.waitAnnounced(kind, a.userID, true)
 	peer := h.m.getRoom(h.channel).peer(a.userID)
@@ -104,72 +110,66 @@ func TestLateRetransmissionIsAccepted(t *testing.T) {
 // O timestamp nunca volta quando outro publisher ocupa o slot, avança o tempo
 // que o slot ficou parado e mantém o espaçamento da origem.
 func TestTimestampMovesForwardAcrossSources(t *testing.T) {
-	const second = 90000
-	for _, start := range []uint32{0, 1000, 1 << 31, 1<<32 - 1} { // origem do segundo publisher
-		tr := &ssnTranslator{}
-		first, next := &forwarder{kind: "video"}, &forwarder{kind: "video"}
-		seq := uint16(0)
-		forward := func(fwd *forwarder, ts uint32) uint32 {
-			t.Helper()
-			seq++
-			pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: ts}}
-			if tr.forward(pkt, fwd) != forwardWrite {
-				t.Fatal("pacote do ocupante atual foi recusado")
+	origins := []uint32{0, 5000, 1 << 31, 3 << 30, 1<<32 - 1} // cada publisher começa num valor aleatório
+	for _, tc := range []struct {
+		kind  string
+		clock int32
+	}{{"video", 90000}, {"audio", 48000}} {
+		for _, origin := range origins {
+			for _, start := range origins {
+				tr := &ssnTranslator{}
+				first, next := &forwarder{kind: tc.kind}, &forwarder{kind: tc.kind}
+				seq := uint16(0)
+				forward := func(fwd *forwarder, ts uint32) uint32 {
+					t.Helper()
+					seq++
+					pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: ts}}
+					if tr.forward(pkt, fwd) != forwardWrite {
+						t.Fatal("pacote do ocupante atual foi recusado")
+					}
+					return pkt.Timestamp
+				}
+				// gap troca o ocupante e retorna o salto do último timestamp ao
+				// primeiro do novo.
+				gap := func(to *forwarder, last, ts uint32) (uint32, int32) {
+					t.Helper()
+					tr.begin(to)
+					got := forward(to, ts)
+					return got, int32(got - last)
+				}
+
+				tr.begin(first)
+				if got := forward(first, origin); got != origin {
+					t.Fatalf("primeiro ocupante: timestamp = %d, esperado o do publisher (%d)", got, origin)
+				}
+				tr.lastAt = tr.lastAt.Add(-30 * time.Minute) // assistido por meia hora
+				last := forward(first, origin+3000)
+				forward(first, origin) // atrasado: não pode virar a referência
+
+				got, jump := gap(next, last, start)
+				if jump < tc.clock/50 || jump > tc.clock {
+					t.Fatalf("%s %d→%d: troca imediata saltou %d, esperado de 20 ms a 1 s", tc.kind, origin, start, jump)
+				}
+				if delta := forward(next, start+3000) - got; delta != 3000 {
+					t.Fatalf("%s %d→%d: espaçamento = %d, esperado 3000", tc.kind, origin, start, delta)
+				}
+				tr.restart(next) // novo keyframe do mesmo publisher
+				last = forward(next, start+9000)
+				if last-got != 9000 {
+					t.Fatalf("%s %d→%d: restart mudou o timestamp (%d, esperado 9000)", tc.kind, origin, start, last-got)
+				}
+
+				tr.lastAt = tr.lastAt.Add(-10 * time.Second)
+				last, jump = gap(first, last, origin)
+				if jump < 10*tc.clock || jump > 11*tc.clock {
+					t.Fatalf("%s %d→%d: salto de %d depois de 10 s parado", tc.kind, origin, start, jump)
+				}
+				tr.lastAt = tr.lastAt.Add(-24 * time.Hour)
+				if _, jump = gap(next, last, start); jump <= 0 {
+					t.Fatalf("%s %d→%d: voltou no tempo depois de um dia parado (%d)", tc.kind, origin, start, jump)
+				}
 			}
-			return pkt.Timestamp
 		}
-
-		tr.begin(first)
-		if got := forward(first, 5000); got != 5000 {
-			t.Fatalf("primeiro ocupante: timestamp = %d, esperado o do publisher", got)
-		}
-		last := forward(first, 8000)
-		forward(first, 5000) // atrasado: não pode virar a referência
-
-		tr.lastAt = tr.lastAt.Add(-10 * time.Second)
-		tr.begin(next)
-		got := forward(next, start)
-		if gap := int32(got - last); gap < 10*second || gap > 11*second {
-			t.Fatalf("origem %d: salto de %d, esperado cerca de 10 s", start, gap)
-		}
-		if delta := forward(next, start+3000) - got; delta != 3000 {
-			t.Fatalf("origem %d: espaçamento = %d, esperado 3000", start, delta)
-		}
-		tr.restart(next) // novo keyframe do mesmo publisher
-		if delta := forward(next, start+9000) - got; delta != 9000 {
-			t.Fatalf("origem %d: restart mudou o timestamp (%d, esperado 9000)", start, delta)
-		}
-
-		tr.lastAt = tr.lastAt.Add(-24 * time.Hour)
-		last = got + 9000
-		tr.begin(first)
-		if gap := int32(forward(first, start) - last); gap <= 0 {
-			t.Fatalf("origem %d: voltou no tempo depois de um dia parado (%d)", start, gap)
-		}
-	}
-}
-
-// Cada ouvinte recebe a sua cópia das extensões RTP: os interceptors gravam nelas
-// o número TWCC da conexão de cada um.
-func TestListenersDoNotShareExtensions(t *testing.T) {
-	const id = 3
-	fan := newFanout(nil)
-	listeners := make([]*forwarder, 2)
-	for i := range listeners {
-		listeners[i] = &forwarder{kind: "audio", fanout: fan, ch: make(chan *rtp.Packet, 1), done: make(chan struct{})}
-		fan.subscribe(listeners[i])
-	}
-	pkt := &rtp.Packet{Header: rtp.Header{Version: 2}}
-	if err := pkt.SetExtension(id, []byte{0, 0}); err != nil {
-		t.Fatalf("SetExtension: %v", err)
-	}
-	fan.distribute(pkt)
-	first, second := <-listeners[0].ch, <-listeners[1].ch
-	if err := first.SetExtension(id, []byte{0, 9}); err != nil {
-		t.Fatalf("SetExtension: %v", err)
-	}
-	if got := second.GetExtension(id); got[1] != 0 {
-		t.Fatalf("um ouvinte recebeu o número TWCC do outro: %v", got)
 	}
 }
 
@@ -210,6 +210,56 @@ func cameraRoom(t *testing.T) (*voiceTestHarness, *voiceTestClient, *voiceTestCl
 	return h, a, b, pub, kind
 }
 
+// Quem assina depois do keyframe inicial, que já foi lido e descartado, recebe
+// outro porque o servidor o pede, mesmo numa tela parada, sem pacote nenhum.
+func TestLateViewerGetsAKeyframe(t *testing.T) {
+	for name, moving := range map[string]bool{"em movimento": true, "tela parada": false} {
+		t.Run(name, func(t *testing.T) {
+			h, a, b, pub, kind := cameraRoom(t)
+			requested := make(chan struct{}, 64)
+			go func() {
+				for {
+					packets, _, err := pub.transceiver.Sender().ReadRTCP()
+					if err != nil {
+						return
+					}
+					for _, packet := range packets {
+						if _, ok := packet.(*rtcp.PictureLossIndication); ok {
+							requested <- struct{}{}
+						}
+					}
+				}
+			}()
+			stop := make(chan struct{})
+			t.Cleanup(func() { close(stop) })
+			go func() {
+				ticker := time.NewTicker(10 * time.Millisecond)
+				defer ticker.Stop()
+				seq := uint16(1)
+				for {
+					select {
+					case <-stop:
+						return
+					case <-requested:
+						seq++
+						writeVP8(pub, seq, lateKeyframeMarker, true)
+					case <-ticker.C:
+						if moving {
+							seq++
+							writeVP8(pub, seq, keyframeMarker, false)
+						}
+					}
+				}
+			}()
+
+			if err := h.m.Subscribe(h.channel, b.userID, b.clientID, a.userID, kind.kind); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			b.waitCount("quem assinou depois ficou sem keyframe", kind.prefix, lateKeyframeMarker, 1)
+		})
+	}
+}
+
 // O início de um keyframe que chega retransmitido, depois de o resto do frame ter
 // sido descartado, não encerra a espera: o vídeo continuaria indecifrável, e sem
 // ninguém pedindo outro keyframe.
@@ -234,5 +284,29 @@ func TestLateKeyframeStartDoesNotEndTheWait(t *testing.T) {
 	b.waitCount("o keyframe novo não chegou", kind.prefix, keyframeMarker, 1)
 	if got := b.count(kind.prefix, lateKeyframeMarker); got != 0 {
 		t.Fatal("o início retransmitido de um keyframe descartado foi encaminhado")
+	}
+}
+
+// Cada ouvinte recebe a sua cópia das extensões RTP: os interceptors gravam nelas
+// o número TWCC da conexão de cada um.
+func TestListenersDoNotShareExtensions(t *testing.T) {
+	const id = 3
+	fan := newFanout(nil)
+	listeners := make([]*forwarder, 2)
+	for i := range listeners {
+		listeners[i] = &forwarder{kind: "audio", fanout: fan, ch: make(chan *rtp.Packet, 1), done: make(chan struct{})}
+		fan.subscribe(listeners[i])
+	}
+	pkt := &rtp.Packet{Header: rtp.Header{Version: 2}}
+	if err := pkt.SetExtension(id, []byte{0, 0}); err != nil {
+		t.Fatalf("SetExtension: %v", err)
+	}
+	fan.distribute(pkt)
+	first, second := <-listeners[0].ch, <-listeners[1].ch
+	if err := first.SetExtension(id, []byte{0, 9}); err != nil {
+		t.Fatalf("SetExtension: %v", err)
+	}
+	if got := second.GetExtension(id); got[1] != 0 {
+		t.Fatalf("um ouvinte recebeu o número TWCC do outro: %v", got)
 	}
 }
