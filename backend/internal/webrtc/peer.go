@@ -503,6 +503,7 @@ func (p *Peer) addICECandidate(candidate, sdpMid string, sdpMLineIndex int) erro
 // disparados por goroutines do pion; eles adquirem p.mu (nunca o inverso).
 func (p *Peer) setupPCEvents(pc *webrtc.PeerConnection) {
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		go drainReceiverRTCP(receiver, track.RID())
 		mid := ""
 		if tc := receiver.RTPTransceiver(); tc != nil {
 			mid = tc.Mid()
@@ -533,6 +534,24 @@ func (p *Peer) setupPCEvents(pc *webrtc.PeerConnection) {
 			p.room.removePeer(p)
 		}
 	})
+}
+
+// drainReceiverRTCP lê o RTCP de uma track recebida até o receiver fechar. O
+// conteúdo não interessa aqui, mas os interceptors do pion só processam o que é
+// lido: sem isso os sender reports do publisher são ignorados, os receiver
+// reports voltam sem LSR/DLSR e ele não consegue medir o RTT.
+func drainReceiverRTCP(receiver *webrtc.RTPReceiver, rid string) {
+	for {
+		var err error
+		if rid != "" {
+			_, _, err = receiver.ReadSimulcastRTCP(rid)
+		} else {
+			_, _, err = receiver.ReadRTCP()
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // onIncomingTrack classifica a track recebida (pelo mid) e a armazena. O
