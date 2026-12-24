@@ -517,6 +517,11 @@ func isH264RandomAccessPacket(payload []byte) bool {
 // Cada slot aceita pacotes apenas do forwarder atual (begin/end), acompanha o
 // maior SSN escrito (não o último, evitando regressão com pacotes fora de
 // ordem) e descarta pacotes anteriores à fronteira atual (base/guarding).
+//
+// O timestamp RTP também é remapeado quando a origem muda. Cada publisher
+// começa o seu num valor aleatório: sem isso, metade das trocas faria o stream
+// voltar no tempo, e o browser descarta todos os frames de um VP8 cujo
+// timestamp e PictureID voltaram, keyframes inclusive (vídeo preto).
 type ssnTranslator struct {
 	mu         sync.Mutex
 	current    *forwarder
@@ -529,6 +534,30 @@ type ssnTranslator struct {
 	// Enquanto guarding vale, pacotes que cairiam antes dele são descartados.
 	base     uint16
 	guarding bool
+
+	// Timestamp: tsOffset vale para toda a ocupação do slot; lastTS é o maior
+	// já escrito e lastAt o momento em que foi.
+	newSource bool
+	tsOffset  uint32
+	lastTS    uint32
+	lastAt    time.Time
+}
+
+// Limites do intervalo entre dois ocupantes de um slot, em tempo de mídia. O
+// máximo mantém o salto longe de 2^31 (6,6 h a 90 kHz), quando a comparação
+// circular o leria como uma volta no tempo.
+const (
+	minSourceGap = 20 * time.Millisecond
+	maxSourceGap = time.Hour
+)
+
+// rtpClockRate é o clock do timestamp RTP: 90 kHz em todos os codecs de vídeo
+// aceitos, 48 kHz no Opus.
+func rtpClockRate(kind string) int64 {
+	if isVideoKind(kind) {
+		return 90000
+	}
+	return 48000
 }
 
 // translatorGuardWindow limita por quantos SSNs depois da fronteira a checagem
@@ -551,6 +580,7 @@ func (t *ssnTranslator) begin(fwd *forwarder) {
 	defer t.mu.Unlock()
 	t.current = fwd
 	t.resync = true
+	t.newSource = true
 }
 
 // end tira fwd do slot (slot liberado). Depois disso nenhum forwarder
@@ -575,7 +605,7 @@ func (t *ssnTranslator) restart(fwd *forwarder) {
 	}
 }
 
-// forward traduz o SSN de pkt se fwd ainda for o forwarder do slot e diz se
+// forward traduz o SSN e o timestamp de pkt se fwd ainda for o forwarder do slot e diz se
 // o pacote deve ser escrito, descartado (anterior à fronteira atual) ou se o
 // forwarder foi substituído e deve parar.
 func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
@@ -608,9 +638,25 @@ func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
 		}
 	}
 
+	now := time.Now()
+	if t.newSource {
+		t.newSource = false
+		t.tsOffset = 0
+		if t.hasWritten {
+			gap := min(max(now.Sub(t.lastAt), minSourceGap), maxSourceGap)
+			ticks := gap.Milliseconds() * rtpClockRate(fwd.kind) / 1000
+			t.tsOffset = t.lastTS + uint32(ticks) - pkt.Header.Timestamp
+		}
+	}
+
 	pkt.Header.SequenceNumber = translated
+	pkt.Header.Timestamp += t.tsOffset
 	if !t.hasWritten || int16(translated-t.lastSSN) > 0 {
 		t.lastSSN = translated
+	}
+	if !t.hasWritten || int32(pkt.Header.Timestamp-t.lastTS) > 0 {
+		t.lastTS = pkt.Header.Timestamp
+		t.lastAt = now
 	}
 	t.hasWritten = true
 	return forwardWrite

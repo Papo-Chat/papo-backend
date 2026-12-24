@@ -100,3 +100,51 @@ func TestLateRetransmissionIsAccepted(t *testing.T) {
 		}
 	}
 }
+
+// O timestamp nunca volta quando outro publisher ocupa o slot, avança o tempo
+// que o slot ficou parado e mantém o espaçamento da origem.
+func TestTimestampMovesForwardAcrossSources(t *testing.T) {
+	const second = 90000
+	for _, start := range []uint32{0, 1000, 1 << 31, 1<<32 - 1} { // origem do segundo publisher
+		tr := &ssnTranslator{}
+		first, next := &forwarder{kind: "video"}, &forwarder{kind: "video"}
+		seq := uint16(0)
+		forward := func(fwd *forwarder, ts uint32) uint32 {
+			t.Helper()
+			seq++
+			pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: seq, Timestamp: ts}}
+			if tr.forward(pkt, fwd) != forwardWrite {
+				t.Fatal("pacote do ocupante atual foi recusado")
+			}
+			return pkt.Timestamp
+		}
+
+		tr.begin(first)
+		if got := forward(first, 5000); got != 5000 {
+			t.Fatalf("primeiro ocupante: timestamp = %d, esperado o do publisher", got)
+		}
+		last := forward(first, 8000)
+		forward(first, 5000) // atrasado: não pode virar a referência
+
+		tr.lastAt = tr.lastAt.Add(-10 * time.Second)
+		tr.begin(next)
+		got := forward(next, start)
+		if gap := int32(got - last); gap < 10*second || gap > 11*second {
+			t.Fatalf("origem %d: salto de %d, esperado cerca de 10 s", start, gap)
+		}
+		if delta := forward(next, start+3000) - got; delta != 3000 {
+			t.Fatalf("origem %d: espaçamento = %d, esperado 3000", start, delta)
+		}
+		tr.restart(next) // novo keyframe do mesmo publisher
+		if delta := forward(next, start+9000) - got; delta != 9000 {
+			t.Fatalf("origem %d: restart mudou o timestamp (%d, esperado 9000)", start, delta)
+		}
+
+		tr.lastAt = tr.lastAt.Add(-24 * time.Hour)
+		last = got + 9000
+		tr.begin(first)
+		if gap := int32(forward(first, start) - last); gap <= 0 {
+			t.Fatalf("origem %d: voltou no tempo depois de um dia parado (%d)", start, gap)
+		}
+	}
+}
