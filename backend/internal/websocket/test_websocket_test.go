@@ -207,6 +207,9 @@ type wsEvent struct {
 	Typing        *string         `json:"typing"`
 	Nickname      *string         `json:"nickname"`
 	Members       []wsEventMember `json:"members"`
+
+	// voice_joined
+	ReceiveSlots map[string]int `json:"receive_slots"`
 }
 
 type wsEventMember struct {

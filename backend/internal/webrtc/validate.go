@@ -32,9 +32,10 @@ func validateSDP(sdpStr string, cfg *config.Config, checkCodec bool) error {
 	}
 
 	// Teto de m-lines: as m-lines do peer (áudio + vídeo + screen + áudio da
-	// tela, no máx. 4) + os slots pré-alocados (N vídeo + K áudio + S áudio de
-	// tela). Mais que isso é injeção de m-lines extras.
-	maxMlines := 4 + cfg.VoiceVideoSlots + cfg.VoiceAudioSlots + cfg.VoiceScreenAudioSlots
+	// tela, no máx. 4) + os slots que um cliente pode pedir (N vídeo + K áudio +
+	// S áudio de tela). Mais que isso é injeção de m-lines extras.
+	limit := maxReceiveSlots(cfg)
+	maxMlines := 4 + limit.Video + limit.Audio + limit.ScreenAudio
 	if len(desc.MediaDescriptions) > maxMlines {
 		return ErrVoiceInvalidSDP
 	}

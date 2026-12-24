@@ -599,11 +599,19 @@ func newVoiceTestHarness(t *testing.T) *voiceTestHarness {
 // recvVideo m-lines de recepção.
 func (h *voiceTestHarness) join(userID string, recvAudio, recvVideo int, options ...func(*webrtc.API)) *voiceTestClient {
 	h.t.Helper()
+	return h.joinWanting(userID, ReceiveSlotsRequest{}, recvAudio, recvVideo, options...)
+}
+
+// joinWanting entra pedindo no voice_join quantas faixas quer receber.
+func (h *voiceTestHarness) joinWanting(
+	userID string, want ReceiveSlotsRequest, recvAudio, recvVideo int, options ...func(*webrtc.API),
+) *voiceTestClient {
+	h.t.Helper()
 	c := newVoiceTestClient(h.t, h.m, h.channel, userID, recvAudio, recvVideo, options...)
 	h.mu.Lock()
 	h.clients[c.clientID] = c
 	h.mu.Unlock()
-	if err := h.m.Join(h.channel, userID, c.clientID); err != nil {
+	if err := h.m.Join(h.channel, userID, c.clientID, want); err != nil {
 		h.t.Fatalf("Join(%s): %v", userID, err)
 	}
 	return c

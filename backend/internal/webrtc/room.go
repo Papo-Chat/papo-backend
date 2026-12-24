@@ -518,7 +518,7 @@ func (r *Room) rebindPublishedTrack(pub *Peer, kind string, track *webrtc.TrackR
 // addPeer adiciona o usuário à sala (cria o peer sem PC — a PeerConnection
 // só existe após o voice_offer). Enforce de VOICE_MAX_ROOM_PEERS. clientID é a
 // conexão que pediu o join (o voice_joined vai só para ela).
-func (r *Room) addPeer(userID, clientID string) error {
+func (r *Room) addPeer(userID, clientID string, want ReceiveSlotsRequest) error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -534,6 +534,7 @@ func (r *Room) addPeer(userID, clientID string) error {
 	}
 
 	peer := newPeer(r.m, r, userID, clientID)
+	peer.receiveSlots = grantReceiveSlots(r.m.cfg, want)
 	r.peers[userID] = peer
 	r.mu.Unlock()
 
@@ -550,7 +551,7 @@ func (r *Room) addPeer(userID, clientID string) error {
 			VideoCodec:     r.m.cfg.VoiceVideoCodec,
 			Members:        members,
 			ActiveSpeakers: r.currentTopK(),
-			ReceiveSlots:   defaultReceiveSlots(r.m.cfg),
+			ReceiveSlots:   peer.receiveSlots,
 		})
 	}
 	r.m.broadcastVoice(r.channelID, VoiceStateUpdate{

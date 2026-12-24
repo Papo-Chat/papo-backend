@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"papo/internal/config"
 
 	"github.com/pion/webrtc/v4"
 )
@@ -399,7 +402,7 @@ func TestVoiceJoinedAnnouncesSlots(t *testing.T) {
 	h.m.cfg.VoiceVideoSlots, h.m.cfg.VoiceAudioSlots, h.m.cfg.VoiceScreenAudioSlots = 5, 7, 0
 	joined := make(chan any, 8)
 	h.m.signaler.SendToClient = func(_ string, event any) { joined <- event }
-	if err := h.m.Join(h.channel, "user-a", "conn-a"); err != nil {
+	if err := h.m.Join(h.channel, "user-a", "conn-a", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 
@@ -527,5 +530,64 @@ func TestLinesOfferedLaterGetSlots(t *testing.T) {
 	}
 	if err := subscribe(); err != nil {
 		t.Fatalf("assinatura depois de oferecer a m-line: %v", err)
+	}
+}
+
+// Cada cliente recebe o que pediu no voice_join, até o máximo do servidor. Quem
+// não pede fica com o padrão, mesmo oferecendo m-lines a mais.
+func TestReceiveSlotsAreNegotiatedPerClient(t *testing.T) {
+	ask := func(n uint) *uint { return &n }
+	audio := func(voices, shares int) []string {
+		var ids []string
+		for i := range voices {
+			ids = append(ids, fmt.Sprintf("papo-audio-%d", i))
+		}
+		for i := range shares {
+			ids = append(ids, fmt.Sprintf("papo-screen-audio-%d", i))
+		}
+		return ids
+	}
+
+	h := newVoiceTestHarness(t) // padrão: 1 vídeo, 2 microfones, 1 áudio de tela
+	h.m.cfg.VoiceMaxVideoSlots, h.m.cfg.VoiceMaxAudioSlots = 3, 5
+	for _, tc := range []struct {
+		name  string
+		want  ReceiveSlotsRequest
+		grant ReceiveSlots
+	}{
+		{"sem pedido", ReceiveSlotsRequest{}, ReceiveSlots{1, 2, 1}},
+		{"mais que o maximo", ReceiveSlotsRequest{ask(100), ask(100), ask(100)}, ReceiveSlots{3, 5, 1}},
+		{"entre o padrao e o maximo", ReceiveSlotsRequest{Video: ask(2), Audio: ask(4)}, ReceiveSlots{2, 4, 1}},
+		{"menos que o padrao", ReceiveSlotsRequest{ask(0), ask(1), ask(1)}, ReceiveSlots{0, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Oferece sempre mais do que pode ser combinado, até o teto do SDP.
+			c := h.joinWanting(tc.name, tc.want, 6, 4)
+			joined := c.waitEvent("voice_joined", func(event any) bool {
+				_, ok := event.(VoiceJoined)
+				return ok
+			}).(VoiceJoined)
+			if joined.ReceiveSlots != tc.grant {
+				t.Fatalf("receive_slots = %+v, esperado %+v", joined.ReceiveSlots, tc.grant)
+			}
+
+			answer := c.negotiate()
+			sent := slices.DeleteFunc(audioMsidsInOrder(answer), func(id string) bool { return id == "" }) // m-lines sem uso
+			if got, want := sent, audio(tc.grant.Audio, tc.grant.ScreenAudio); !slices.Equal(got, want) {
+				t.Errorf("áudio no answer = %v, esperado %v", got, want)
+			}
+			if got := strings.Count(answer, "a=msid:papo-video "); got != tc.grant.Video {
+				t.Errorf("vídeos no answer = %d, esperado %d", got, tc.grant.Video)
+			}
+		})
+	}
+}
+
+// O máximo nunca fica abaixo do padrão: sem VOICE_MAX_*, pedir o que o servidor
+// já dá a todos funciona.
+func TestMaxReceiveSlotsIsAtLeastTheDefault(t *testing.T) {
+	cfg := &config.Config{VoiceVideoSlots: 6, VoiceAudioSlots: 8, VoiceScreenAudioSlots: 2, VoiceMaxAudioSlots: 4}
+	if got := maxReceiveSlots(cfg); got != (ReceiveSlots{6, 8, 2}) {
+		t.Fatalf("máximo = %+v, esperado o padrão", got)
 	}
 }

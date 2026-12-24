@@ -771,7 +771,7 @@ func TestPeerIsOwnedByJoiningClient(t *testing.T) {
 	m := testManager(t, cfg)
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "owner"); err != nil {
+	if err := m.Join("ch", "u", "owner", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	if err := m.Leave("ch", "u", "other-tab"); !errors.Is(err, ErrVoiceNotFound) {
@@ -1354,7 +1354,7 @@ func TestPeerIDIdentifiesEachJoin(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("primeiro Join: %v", err)
 	}
 	first := <-joined
@@ -1371,7 +1371,7 @@ func TestPeerIDIdentifiesEachJoin(t *testing.T) {
 	if err := m.Leave("ch", "u", "conn"); err != nil {
 		t.Fatalf("Leave: %v", err)
 	}
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("segundo Join: %v", err)
 	}
 	second := <-joined
@@ -1567,7 +1567,7 @@ func TestRoomClosedErrorCarriesChannel(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	m.DestroyRoom("ch")
@@ -1606,7 +1606,7 @@ func TestLateLeaveCarriesOldPeerID(t *testing.T) {
 	m.signaler.BroadcastToUsers = func(allowed map[string]bool, event any) {
 		if leave, ok := event.(VoiceLeave); ok && !rejoined {
 			rejoined = true
-			if err := m.Join("ch", "u", "conn"); err != nil {
+			if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 				t.Fatalf("rejoin durante a remoção: %v", err)
 			}
 			received = append(received, leave)
@@ -1614,7 +1614,7 @@ func TestLateLeaveCarriesOldPeerID(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	room := m.getRoom("ch")
@@ -1694,7 +1694,7 @@ func TestLeaveReachesUserWithoutConnectVoice(t *testing.T) {
 	}
 	defer m.Shutdown()
 
-	if err := m.Join("ch", "u", "conn"); err != nil {
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	if err := m.Leave("ch", "u", "conn"); err != nil {

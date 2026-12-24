@@ -626,7 +626,7 @@ func TestLiveOfferSSRCCollisionRotatesActiveVideoSlotCSRC(t *testing.T) {
 	m.signaler.SendToClient = func(_ string, ev any) { events <- ev }
 	defer m.Shutdown()
 
-	if err := m.Join("voice-channel", "sub", "sub-client"); err != nil {
+	if err := m.Join("voice-channel", "sub", "sub-client", ReceiveSlotsRequest{}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
 	room := m.getRoom("voice-channel")

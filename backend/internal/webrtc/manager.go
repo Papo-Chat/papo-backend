@@ -307,7 +307,7 @@ func (m *Manager) userRoomCount(userID string) int {
 // e VOICE_MAX_ROOMS_PER_USER. A permissão de canal (connect_voice) é checada
 // antes, no websocket/client.go. clientID identifica a conexão que pediu o
 // join (o voice_joined vai só para ela, não para todas as conexões do usuário).
-func (m *Manager) Join(channelID, userID, clientID string) error {
+func (m *Manager) Join(channelID, userID, clientID string, want ReceiveSlotsRequest) error {
 	if m.stopped.Load() {
 		return ErrVoiceRoomClosed
 	}
@@ -327,7 +327,7 @@ func (m *Manager) Join(channelID, userID, clientID string) error {
 		if room == nil {
 			room = m.createRoom(channelID)
 		}
-		err := room.addPeer(userID, clientID)
+		err := room.addPeer(userID, clientID, want)
 		if errors.Is(err, ErrVoiceRoomClosed) {
 			// O cleanup venceu a corrida e já removeu a Room do manager.
 			continue
