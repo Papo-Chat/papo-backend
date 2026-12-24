@@ -11,7 +11,6 @@ import (
 	"papo/internal/models"
 
 	"github.com/google/uuid"
-	"github.com/pion/rtcp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 )
@@ -1641,28 +1640,11 @@ func (p *Peer) setAudioSet(
 	p.sendRouteUpdates(updates)
 }
 
-// sendPLI pede um keyframe ao publisher na troca de conteúdo de slot de vídeo
-// (D7). O PLI vai na PC do publisher, para o SSRC da track.
-func sendPLI(pc *webrtc.PeerConnection, track *webrtc.TrackRemote) {
-	if pc == nil || track == nil {
-		return
+// requestKeyframe pede ao peer um keyframe da track do fanout.
+func (p *Peer) requestKeyframe(f *fanout) {
+	if p != nil {
+		f.requestKeyframe(p.PC())
 	}
-	_ = pc.WriteRTCP([]rtcp.Packet{
-		&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())},
-	})
-}
-
-func (p *Peer) requestKeyframe(track *webrtc.TrackRemote) {
-	if p == nil || track == nil {
-		return
-	}
-
-	pc := p.PC()
-	if pc == nil {
-		return
-	}
-
-	sendPLI(pc, track)
 }
 
 // sendPLIBurst pede um keyframe e repete o pedido, mas só enquanto alguém ainda o
@@ -1672,7 +1654,7 @@ func sendPLIBurst(pc *webrtc.PeerConnection, fanout *fanout) {
 	if pc == nil || fanout == nil {
 		return
 	}
-	sendPLI(pc, fanout.track)
+	fanout.requestKeyframe(pc)
 	go func() {
 		for _, delay := range []time.Duration{250 * time.Millisecond, time.Second} {
 			time.Sleep(delay)
@@ -1681,7 +1663,7 @@ func sendPLIBurst(pc *webrtc.PeerConnection, fanout *fanout) {
 				!fanout.needsKeyframe() {
 				return
 			}
-			sendPLI(pc, fanout.track)
+			fanout.requestKeyframe(pc)
 		}
 	}()
 }

@@ -360,6 +360,35 @@ func TestSubscribingAsksForOneKeyframe(t *testing.T) {
 	}
 }
 
+// Muitos espectadores pedindo keyframes viram um pedido por intervalo, e o último
+// não se perde: quem pediu logo depois de um keyframe sair ainda precisa de outro.
+func TestKeyframeRequestsAreSpaced(t *testing.T) {
+	h, a, _, pub, _ := cameraRoom(t)
+	plis := countPLIs(pub)
+	peer := h.m.getRoom(h.channel).peer(a.userID)
+	peer.mu.Lock()
+	f := peer.fanouts["video"]
+	peer.mu.Unlock()
+
+	const span = 1200 * time.Millisecond
+	for start := time.Now(); time.Since(start) < span; time.Sleep(5 * time.Millisecond) {
+		peer.requestKeyframe(f)
+	}
+	time.Sleep(2 * keyframeSpacing)
+	if got, most := plis.Load(), int64(span/keyframeSpacing)+2; got < 3 || got > most {
+		t.Fatalf("%d keyframes pedidos em %v, esperado de 3 a %d", got, span, most)
+	}
+
+	time.Sleep(keyframeSpacing)
+	plis.Store(0)
+	peer.requestKeyframe(f)
+	peer.requestKeyframe(f)
+	time.Sleep(3 * keyframeSpacing)
+	if got := plis.Load(); got != 2 {
+		t.Fatalf("%d keyframes pedidos por dois pedidos seguidos, esperado 2: um na hora e um no fim do intervalo", got)
+	}
+}
+
 // countPLIs conta os keyframes que o SFU pede a quem publica.
 func countPLIs(pub *publication) *atomic.Int64 {
 	count := &atomic.Int64{}

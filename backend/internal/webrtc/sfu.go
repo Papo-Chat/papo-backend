@@ -127,17 +127,15 @@ func (s *slot) startRTCPFeedback() {
 
 			s.peer.mu.Lock()
 			owner := s.owner
-			src := s.src
-			kind := s.kind
-			paused := s.fwd != nil && s.fwd.paused.Load()
+			fwd := s.fwd
 			s.peer.mu.Unlock()
 
 			// Num vídeo pausado, o keyframe só custaria banda aos outros.
-			if owner == nil || src == nil || !isVideoKind(kind) || paused {
+			if owner == nil || fwd == nil || !isVideoKind(fwd.kind) || fwd.paused.Load() {
 				continue
 			}
 
-			owner.requestKeyframe(src)
+			owner.requestKeyframe(fwd.fanout)
 		}
 	}()
 }
@@ -297,7 +295,7 @@ func (f *forwarder) run() {
 					now := time.Now()
 					if f.lastKeyframePLIAt.IsZero() || now.Sub(f.lastKeyframePLIAt) >= 500*time.Millisecond {
 						f.lastKeyframePLIAt = now
-						f.owner.requestKeyframe(f.fanout.track)
+						f.owner.requestKeyframe(f.fanout)
 					}
 					continue
 				}
@@ -355,6 +353,11 @@ type fanout struct {
 	// armado, se houver.
 	newestSeq atomic.Int32
 	republish atomic.Pointer[republishConfirmation]
+
+	// Pedidos de keyframe (ver requestKeyframe).
+	keyframeMu      sync.Mutex
+	keyframeAskedAt time.Time
+	keyframeQueued  bool
 
 	// Taxa da track. A janela em andamento é só do reader.
 	rate        atomic.Uint64 // float64, em bytes/s
@@ -449,6 +452,48 @@ func (f *fanout) needsKeyframe() bool {
 		}
 	}
 	return false
+}
+
+// keyframeSpacing é o menor intervalo entre dois pedidos de keyframe da mesma
+// track. O encoder do Chromium também não faz dois em menos tempo que isso.
+const keyframeSpacing = 300 * time.Millisecond
+
+// requestKeyframe pede um keyframe ao publisher. Todos os espectadores pedem para
+// a mesma track, e cada keyframe vai inteiro para todos: os pedidos seguidos viram
+// um só, no fim do intervalo. Ele não pode ser descartado, porque quem pediu pode
+// ter perdido justamente o keyframe que acabou de sair.
+func (f *fanout) requestKeyframe(pc *webrtc.PeerConnection) {
+	if f == nil || f.track == nil || pc == nil {
+		return
+	}
+	f.keyframeMu.Lock()
+	defer f.keyframeMu.Unlock()
+	if f.keyframeQueued {
+		return
+	}
+	wait := keyframeSpacing - time.Since(f.keyframeAskedAt)
+	if wait <= 0 {
+		f.sendPLILocked(pc)
+		return
+	}
+	f.keyframeQueued = true
+	time.AfterFunc(wait, func() {
+		f.keyframeMu.Lock()
+		defer f.keyframeMu.Unlock()
+		f.keyframeQueued = false
+		select {
+		case <-f.done:
+		default:
+			f.sendPLILocked(pc)
+		}
+	})
+}
+
+// sendPLILocked manda o pedido (D7), para o SSRC da track. O caller segura
+// f.keyframeMu.
+func (f *fanout) sendPLILocked(pc *webrtc.PeerConnection) {
+	f.keyframeAskedAt = time.Now()
+	_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(f.track.SSRC())}})
 }
 
 // measure atualiza a taxa da track a cada segundo. A média com as anteriores
