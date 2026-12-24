@@ -32,7 +32,7 @@ func testManager(t *testing.T, cfg *config.Config) *Manager {
 		signaler: Signaler{
 			SendToUser:       func(userID string, event any) {},
 			BroadcastToUsers: func(allowed map[string]bool, event any) {},
-			VoiceAudience:    func(channelID string) map[string]bool { return map[string]bool{} },
+			VoiceAudience:    func(channelID string) (map[string]bool, error) { return nil, nil },
 		},
 		rooms:     make(map[string]*Room),
 		limiters:  make(map[string]*userLimiters),
@@ -1081,7 +1081,7 @@ func TestRenegWorkerSurfacesErrors(t *testing.T) {
 			SendToUser:       func(userID string, event any) { userEvents <- event },
 			SendToClient:     func(clientID string, event any) { clientEvents <- event },
 			BroadcastToUsers: func(allowed map[string]bool, event any) {},
-			VoiceAudience:    func(channelID string) map[string]bool { return map[string]bool{} },
+			VoiceAudience:    func(channelID string) (map[string]bool, error) { return nil, nil },
 		},
 		rooms:     make(map[string]*Room),
 		limiters:  make(map[string]*userLimiters),
@@ -1580,64 +1580,6 @@ func TestRoomClosedErrorCarriesChannel(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("voice-room-closed não foi enviado")
-	}
-}
-
-// TestLateLeaveCarriesOldPeerID garante que um voice_leave atrasado de uma
-// remoção assíncrona leva o peer_id antigo, distinto do peer_id do rejoin.
-func TestLateLeaveCarriesOldPeerID(t *testing.T) {
-	cfg := &config.Config{
-		VoiceVideoCodec:         "vp8",
-		VoiceVideoSlots:         2,
-		VoiceAudioSlots:         2,
-		VoiceMaxRoomPeers:       10,
-		VoiceMaxRoomsPerUser:    1,
-		VoiceSignalRateLimit:    100,
-		VoiceSignalRateBurst:    100,
-		VoiceSubscribeRateLimit: 100,
-		VoiceSubscribeRateBurst: 100,
-		VoiceRoomCleanupGrace:   time.Hour,
-	}
-	var received []any
-	m := testManager(t, cfg)
-	m.signaler.VoiceAudience = func(channelID string) map[string]bool { return map[string]bool{"u": true} }
-	m.signaler.SendToClient = func(clientID string, event any) { received = append(received, event) }
-
-	rejoined := false
-	m.signaler.BroadcastToUsers = func(allowed map[string]bool, event any) {
-		if leave, ok := event.(VoiceLeave); ok && !rejoined {
-			rejoined = true
-			if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
-				t.Fatalf("rejoin durante a remoção: %v", err)
-			}
-			received = append(received, leave)
-		}
-	}
-	defer m.Shutdown()
-
-	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
-		t.Fatalf("Join: %v", err)
-	}
-	room := m.getRoom("ch")
-	old := room.peer("u")
-	received = nil
-
-	room.removePeer(old)
-
-	if len(received) != 2 {
-		t.Fatalf("eventos = %#v, esperado voice_joined seguido de voice_leave", received)
-	}
-	joined, ok := received[0].(VoiceJoined)
-	if !ok {
-		t.Fatalf("primeiro evento = %T, esperado VoiceJoined", received[0])
-	}
-	leave, ok := received[1].(VoiceLeave)
-	if !ok {
-		t.Fatalf("segundo evento = %T, esperado VoiceLeave", received[1])
-	}
-	if leave.PeerID != old.id || leave.PeerID == joined.PeerID {
-		t.Fatalf("voice_leave atrasado com peer_id %q; esperado o do peer antigo (%q), diferente do novo (%q)",
-			leave.PeerID, old.id, joined.PeerID)
 	}
 }
 

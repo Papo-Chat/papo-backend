@@ -69,8 +69,9 @@ type Signaler struct {
 	BroadcastToUsers func(allowed map[string]bool, event any)
 	// VoiceAudience retorna os usuários online autorizados a escutar os
 	// eventos de voz do canal (permissão connect_voice, via
-	// services.VoiceConnectors). Nil/erro vira mapa vazio (ninguém recebe).
-	VoiceAudience func(channelID string) map[string]bool
+	// services.VoiceConnectors). Um canal que não existe mais não tem
+	// audiência; um erro é temporário, e a sala tenta de novo.
+	VoiceAudience func(channelID string) (map[string]bool, error)
 }
 
 // Manager é o SFU embutido: estado efêmero de salas de voz em memória
@@ -148,25 +149,6 @@ func NewManager(cfg *config.Config, s Signaler) *Manager {
 // GetManager retorna o manager global (nil se o main.go ainda não o criou).
 func GetManager() *Manager {
 	return manager
-}
-
-// audience retorna a audiência autorizada do canal (usuários online com
-// permissão connect_voice — mesma regra de quem pode entrar na call).
-func (m *Manager) audience(channelID string) map[string]bool {
-	if m.signaler.VoiceAudience == nil {
-		return map[string]bool{}
-	}
-	return m.signaler.VoiceAudience(channelID)
-}
-
-// broadcastVoice envia um evento de voz aos leitores autorizados do canal.
-func (m *Manager) broadcastVoice(channelID string, event any) {
-	m.broadcastTo(m.audience(channelID), event)
-}
-
-// broadcastTo envia um evento de voz a uma audiência já computada.
-func (m *Manager) broadcastTo(allowed map[string]bool, event any) {
-	m.signaler.BroadcastToUsers(allowed, event)
 }
 
 // registerSSRC associa o SSRC de uma track de áudio recebida ao peer

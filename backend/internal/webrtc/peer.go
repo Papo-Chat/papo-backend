@@ -1705,29 +1705,23 @@ func (p *Peer) updateMediaIntent(cameraOn, screenSharing *bool) {
 	}
 }
 
-func (p *Peer) updatePublishedMedia(
-	cameraOn,
-	screenSharing,
-	screenAudio *bool,
-) (models.VoiceState, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	changed := false
-	if cameraOn != nil && p.cameraOn != *cameraOn {
-		p.cameraOn = *cameraOn
-		changed = true
+// setPublishedLocked marca o kind como publicado ou não e diz se mudou. Roda em
+// Room.changeState.
+func (p *Peer) setPublishedLocked(kind string, on bool) bool {
+	var published *bool
+	switch kind {
+	case "video":
+		published = &p.cameraOn
+	case "screen":
+		published = &p.screenSharing
+	case "screen_audio":
+		published = &p.screenAudio
+	default:
+		return false
 	}
-	if screenSharing != nil && p.screenSharing != *screenSharing {
-		p.screenSharing = *screenSharing
-		changed = true
-	}
-	if screenAudio != nil && p.screenAudio != *screenAudio {
-		p.screenAudio = *screenAudio
-		changed = true
-	}
-
-	return p.stateLocked(), changed
+	changed := *published != on
+	*published = on
+	return changed
 }
 
 // stateLocked monta o estado de voz do peer (o caller segura p.mu).
@@ -1745,23 +1739,6 @@ func (p *Peer) stateLocked() models.VoiceState {
 func (p *Peer) state() models.VoiceState {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.stateLocked()
-}
-
-// updateState atualiza o estado de voz (campos nil não mudam) e retorna o
-// estado resultante.
-func (p *Peer) updateState(muted, cameraOn, screenSharing *bool) models.VoiceState {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if muted != nil {
-		p.muted = *muted
-	}
-	if cameraOn != nil {
-		p.cameraOn = *cameraOn
-	}
-	if screenSharing != nil {
-		p.screenSharing = *screenSharing
-	}
 	return p.stateLocked()
 }
 

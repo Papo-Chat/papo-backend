@@ -570,6 +570,7 @@ func newVoiceTestHarness(t *testing.T) *voiceTestHarness {
 	}
 	m.api = api
 	t.Cleanup(m.Shutdown)
+	t.Cleanup(func() { settleAll(t, m) })
 
 	h := &voiceTestHarness{
 		t:          t,

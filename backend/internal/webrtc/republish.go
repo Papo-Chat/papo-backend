@@ -1,11 +1,5 @@
 package webrtc
 
-import (
-	"papo/internal/models"
-
-	"github.com/pion/webrtc/v4"
-)
-
 // Republicação no mesmo mid.
 //
 // Um cliente que desliga a câmera (ou a tela, ou o áudio da tela) mantendo a
@@ -81,40 +75,18 @@ func (p *Peer) armRepublish(kind string) {
 		return
 	}
 	f.confirmRepublish(func() {
-		state, current, changed := p.markRepublished(kind, epoch, track)
-		if !current {
-			return
+		current := false
+		p.room.changeState(p, func() bool {
+			// A época ainda é a mesma e a track ainda é a do kind, sob o lock que a
+			// parada usa: uma parada que chega depois desmarca, e uma que chegou
+			// antes vence.
+			current = !p.closed && p.publishEpoch[kind] == epoch && p.trackOfKindLocked(kind) == track
+			return current && p.setPublishedLocked(kind, true)
+		})
+		if current {
+			p.room.rebindPublishedTrack(p, kind, track)
 		}
-		if changed {
-			p.room.broadcastState(state)
-		}
-		p.room.rebindPublishedTrack(p, kind, track)
 	})
-}
-
-// markRepublished marca kind como publicado se a época ainda é epoch e track
-// ainda é a do kind, sob o mesmo lock que a parada usa: uma parada que chega
-// depois desmarca, e uma que chegou antes vence.
-func (p *Peer) markRepublished(kind string, epoch uint64, track *webrtc.TrackRemote) (models.VoiceState, bool, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.publishEpoch[kind] != epoch || p.trackOfKindLocked(kind) != track {
-		return models.VoiceState{}, false, false
-	}
-	var published *bool
-	switch kind {
-	case "video":
-		published = &p.cameraOn
-	case "screen":
-		published = &p.screenSharing
-	case "screen_audio":
-		published = &p.screenAudio
-	default:
-		return models.VoiceState{}, false, false
-	}
-	changed := !*published
-	*published = true
-	return p.stateLocked(), true, changed
 }
 
 // confirmRepublish arma fire para o primeiro pacote mais novo do que todos os

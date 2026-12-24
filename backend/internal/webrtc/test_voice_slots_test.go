@@ -210,13 +210,10 @@ func TestUnmuteRoutesBeforeLookingUpTheAudience(t *testing.T) {
 	pub.muted = true
 	pub.mu.Unlock()
 
-	routed := false
-	m.signaler.VoiceAudience = func(string) map[string]bool {
-		routed = hears(sub, pub)
-		return nil
-	}
+	release := stallAudience(t, m, room)
+	defer release()
 	room.setMuted("user-a", false)
-	if !routed {
+	if !hears(sub, pub) {
 		t.Fatal("a voz esperou a consulta da audiência")
 	}
 }

@@ -39,14 +39,10 @@ func setupVoiceManager(t *testing.T, hub *Hub) *webrtc.Manager {
 		BroadcastToUsers: func(allowed map[string]bool, event any) {
 			hub.BroadcastToUsers(event, allowed)
 		},
-		VoiceAudience: func(channelID string) map[string]bool {
+		VoiceAudience: func(channelID string) (map[string]bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			allowed, err := services.VoiceConnectors(ctx, channelID, hub.OnlineUserIDs())
-			if err != nil {
-				return map[string]bool{}
-			}
-			return allowed
+			return services.VoiceConnectors(ctx, channelID, hub.OnlineUserIDs())
 		},
 	})
 	t.Cleanup(m.Shutdown)
