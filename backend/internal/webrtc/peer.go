@@ -1755,6 +1755,13 @@ func (p *Peer) close() {
 	p.pc = nil
 	audioSSRC := p.audioSSRC
 	p.audioSSRC = 0
+	// Os forwarders de quem sai param aqui: nos fanouts dos outros, eles
+	// continuariam copiando cada pacote até o publisher parar.
+	for _, pool := range [][]*slot{p.videoSlots, p.audioSlots, p.screenAudioSlots} {
+		for _, s := range pool {
+			s.release()
+		}
+	}
 	p.mu.Unlock()
 
 	// Encerra os fanouts (readers únicos das tracks) ANTES de fechar a PC:

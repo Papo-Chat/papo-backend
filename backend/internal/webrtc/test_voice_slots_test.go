@@ -588,3 +588,37 @@ func TestMaxReceiveSlotsIsAtLeastTheDefault(t *testing.T) {
 		t.Fatalf("máximo = %+v, esperado o padrão", got)
 	}
 }
+
+// Quem sai para de receber: um forwarder esquecido no fanout de quem fica copia
+// cada pacote até o publisher parar, e cada reentrada deixaria mais um.
+func TestLeavingStopsReceiving(t *testing.T) {
+	m, room, sub := slotRoom(t)
+	sub.publishSlots(newSlots{
+		video:       []*slot{{peer: sub, local: mustVideoTrack(t, "papo-video-0")}},
+		audio:       []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}},
+		screenAudio: []*slot{{peer: sub, local: mustAudioTrack(t, "papo-screen-audio-0")}},
+	})
+	pub := cameraPublisher(t, m, room, "user-a")
+	defer pub.close()
+	if err := sub.assignSlot(pub, "video"); err != nil {
+		t.Fatalf("assignSlot: %v", err)
+	}
+	fanouts := map[string]*fanout{"audio": startedFanout(&webrtc.TrackRemote{}), "screen_audio": startedFanout(&webrtc.TrackRemote{})}
+	pub.mu.Lock()
+	fanouts["video"] = pub.fanouts["video"]
+	pub.mu.Unlock()
+	sub.mu.Lock()
+	sub.audioSlots[0].assignWithFanout(pub, "audio", fanouts["audio"].track, fanouts["audio"])
+	sub.screenAudioSlots[0].assignWithFanout(pub, "screen_audio", fanouts["screen_audio"].track, fanouts["screen_audio"])
+	sub.mu.Unlock()
+
+	sub.close()
+	for kind, f := range fanouts {
+		f.mu.RLock()
+		left := len(f.subs)
+		f.mu.RUnlock()
+		if left != 0 {
+			t.Errorf("%s: %d forwarders ainda copiam pacotes para quem saiu", kind, left)
+		}
+	}
+}
