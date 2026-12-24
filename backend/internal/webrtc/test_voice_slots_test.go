@@ -158,7 +158,7 @@ func speakerIn(t *testing.T, m *Manager, room *Room, userID string, track *webrt
 	pub.mu.Lock()
 	pub.muted = false
 	pub.audioMID = "0"
-	pub.activeMidRole["0"] = roleAudio
+	pub.midRole["0"], pub.activeMidRole["0"] = roleAudio, roleAudio
 	if track != nil {
 		pub.setTestMicrophone(track)
 	}

@@ -64,7 +64,7 @@ func (p *Peer) bumpPublishEpoch(kind string) {
 func (p *Peer) armRepublish(kind string) {
 	track := p.trackOfKind(kind)
 	if track == nil {
-		// Nenhum pacote chegou antes da parada: o OnTrack ainda vai disparar.
+		// Nenhum pacote chegou ainda: o OnTrack vai disparar e anunciar.
 		return
 	}
 	p.mu.Lock()
@@ -74,19 +74,7 @@ func (p *Peer) armRepublish(kind string) {
 	if f == nil {
 		return
 	}
-	f.confirmRepublish(func() {
-		current := false
-		p.room.changeState(p, func() bool {
-			// A época ainda é a mesma e a track ainda é a do kind, sob o lock que a
-			// parada usa: uma parada que chega depois desmarca, e uma que chegou
-			// antes vence.
-			current = !p.closed && p.publishEpoch[kind] == epoch && p.trackOfKindLocked(kind) == track
-			return current && p.setPublishedLocked(kind, true)
-		})
-		if current {
-			p.room.rebindPublishedTrack(p, kind, track)
-		}
-	})
+	f.confirmRepublish(func() { p.announceTrack(kind, epoch, track) })
 }
 
 // confirmRepublish arma fire para o primeiro pacote mais novo do que todos os

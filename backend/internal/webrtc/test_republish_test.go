@@ -329,3 +329,74 @@ func TestRepublishNeverAnnouncesStoppedReceiver(t *testing.T) {
 	pub.send(freshMarker)
 	h.waitAnnounced(kind, a.userID, true)
 }
+
+// Ligar, desligar e ligar depressa: o primeiro pacote chega só depois do offer que
+// desligou. O pion anuncia a track uma vez, então jogá-la fora ali deixava a mídia
+// muda até o fim da call.
+func TestTrackArrivingAfterTheStopIsKept(t *testing.T) {
+	for _, kind := range republishKinds() {
+		t.Run(kind.kind, func(t *testing.T) {
+			t.Parallel()
+			h := newVoiceTestHarness(t)
+			a, b := h.joinCurrent("user-a"), h.joinCurrent("user-b")
+			a.negotiate()
+			b.negotiate()
+			waitForConnected(t, a.pc)
+			waitForConnected(t, b.pc)
+
+			kind.intent(h, a, true)
+			pub := publish(t, a, kind)
+			a.negotiate()
+			kind.intent(h, a, false)
+			a.negotiate()
+			for range 2 {
+				pub.write(uint16(pub.seq.Add(2)), staleMarker)
+			}
+			h.neverAnnounced(kind, a.userID, 300*time.Millisecond, "depois de desligado")
+
+			kind.intent(h, a, true)
+			a.negotiate()
+			pub.send(freshMarker)
+			h.waitAnnounced(kind, a.userID, true)
+			if err := h.m.Subscribe(h.channel, b.userID, b.clientID, a.userID, kind.kind); err != nil {
+				t.Fatalf("Subscribe: %v", err)
+			}
+			b.waitCount("a mídia religada não chegou a B", kind.prefix, freshMarker, 5)
+		})
+	}
+}
+
+// A track atrasada de uma m-line desligada não toma o lugar da câmera que já está
+// no ar em outra.
+func TestLateTrackDoesNotReplaceTheOneOnAir(t *testing.T) {
+	m, room, _ := slotRoom(t)
+	pub := cameraPublisher(t, m, room, "user-a")
+	defer pub.close()
+	pub.mu.Lock()
+	pub.midRole["1"], pub.midRole["7"] = roleCamera, roleCamera
+	onAir := pub.videoTrack
+	pub.mu.Unlock()
+
+	pub.onIncomingTrack(&webrtc.TrackRemote{}, "7")
+	if pub.trackOfKind("video") != onAir {
+		t.Fatal("a track atrasada tirou do ar a câmera em uso")
+	}
+}
+
+// Um anúncio que atrasou até a mídia parar e voltar não vale pela volta.
+func TestAnnouncementOfAnEarlierPublicationIsVoid(t *testing.T) {
+	m, room, _ := slotRoom(t)
+	pub := cameraPublisher(t, m, room, "user-a")
+	defer pub.close()
+	track := pub.trackOfKind("video")
+
+	pub.bumpPublishEpoch("video")
+	pub.announceTrack("video", 0, track)
+	if pub.state().CameraOn {
+		t.Fatal("o anúncio da publicação anterior valeu para a nova")
+	}
+	pub.announceTrack("video", 1, track)
+	if !pub.state().CameraOn {
+		t.Fatal("o anúncio da publicação atual não valeu")
+	}
+}

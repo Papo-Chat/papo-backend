@@ -590,11 +590,16 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		return
 	}
 
-	role, ok := p.activeMidRole[mid]
-	if !ok {
+	// O primeiro pacote pode chegar depois do offer que desligou a mídia. O pion
+	// não anuncia a track de novo, então ela é guardada para quando religarem; só
+	// o que está ligado é publicado. A exceção é outra m-line já ter assumido o
+	// papel: a track dela não pode ser trocada pela atrasada.
+	role, known := p.midRole[mid]
+	if !known || (p.activeMidRole[mid] != role && hasRole(p.activeMidRole, role)) {
 		p.mu.Unlock()
 		return
 	}
+	epoch := p.publishEpoch[publishedKindOf(role)]
 
 	var newSSRC, oldSSRC uint32
 	var oldFanout *fanout
@@ -661,28 +666,32 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		}
 	}
 
-	switch role {
-	case roleAudio:
+	if role == roleAudio {
 		// P0: o active-speaker depende de ReadRTP. O reader precisa existir mesmo
 		// sem subscribers, senão scores/top-K nunca nascem.
 		_ = p.fanoutFor("audio", track)
 		p.room.syncAudio()
-	case roleCamera:
-		_ = p.fanoutFor("video", track)
-		// Só anuncia camera_on depois que a track está armazenada e portanto
-		// Subscribe(video) já pode passar em hasActiveTrack.
-		p.room.setPublishedKind(p, "video", true)
-		p.room.rebindPublishedTrack(p, "video", track)
-	case roleScreen:
-		_ = p.fanoutFor("screen", track)
-		// Mesmo contrato para screen share: o evento de estado passa a ser um
-		// sinal de "track pronta", não apenas intenção de publicar.
-		p.room.setPublishedKind(p, "screen", true)
-		p.room.rebindPublishedTrack(p, "screen", track)
-	case roleScreenAudio:
-		_ = p.fanoutFor("screen_audio", track)
-		p.room.setPublishedKind(p, "screen_audio", true)
-		p.room.rebindPublishedTrack(p, "screen_audio", track)
+		return
+	}
+	// Só anuncia depois que a track está armazenada, e portanto Subscribe já pode
+	// passar em hasActiveTrack: o evento de estado é um sinal de "track pronta",
+	// não apenas de intenção de publicar.
+	kind := publishedKindOf(role)
+	_ = p.fanoutFor(kind, track)
+	p.announceTrack(kind, epoch, track)
+}
+
+// announceTrack anuncia kind como publicado e religa os slots que o assinam, se
+// nada mudou desde epoch e track ainda é a do kind. A checagem roda sob o lock que
+// a parada usa: uma parada que chega depois desmarca, e uma que chegou antes vence.
+func (p *Peer) announceTrack(kind string, epoch uint64, track *webrtc.TrackRemote) {
+	current := false
+	p.room.changeState(p, func() bool {
+		current = !p.closed && p.publishEpoch[kind] == epoch && p.trackOfKindLocked(kind) == track
+		return current && p.setPublishedLocked(kind, true)
+	})
+	if current {
+		p.room.rebindPublishedTrack(p, kind, track)
 	}
 }
 
