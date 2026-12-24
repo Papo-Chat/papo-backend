@@ -132,7 +132,7 @@ func TestVideoRouteCSRCExhaustionFailsClosed(t *testing.T) {
 func TestDelayedForwarderWriteKeepsOldCSRC(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
 
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()

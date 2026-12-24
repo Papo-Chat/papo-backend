@@ -1467,6 +1467,10 @@ func cameraPublisher(t *testing.T, m *Manager, room *Room, userID string) *Peer 
 	pub.activeMidRole["1"] = roleCamera
 	pub.fanouts["video"] = startedFanout(track)
 	pub.mu.Unlock()
+	// Como em produção: só quem está na sala publica.
+	room.mu.Lock()
+	room.peers[userID] = pub
+	room.mu.Unlock()
 	return pub
 }
 

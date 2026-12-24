@@ -908,7 +908,7 @@ func (p *Peer) hasActiveTrack(kind string) bool {
 }
 
 // fanoutFor retorna o fanout (reader único) da track do kind, criando sob
-// demanda. Retorna nil quando a track é nil. O caller NÃO pode estar segurando
+// demanda. Retorna nil quando a track é nil ou o peer já fechou. O caller NÃO pode estar segurando
 // p.mu (adquire internamente) — os callers resolvem o fanout ANTES de segurar
 // o lock do subscriber (evita subscriber.mu → publisher.mu).
 //
@@ -920,6 +920,9 @@ func (p *Peer) fanoutFor(kind string, track *webrtc.TrackRemote) *fanout {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
 	if f := p.fanouts[kind]; f != nil && f.track == track {
 		return f
 	}
@@ -953,11 +956,8 @@ func (p *Peer) stopAllFanouts() {
 	}
 }
 
-func videoSubscriptionKey(pub *Peer, kind string) string {
-	if pub == nil {
-		return ""
-	}
-	return pub.userID + ":" + kind
+func videoSubscriptionKey(pubID, kind string) string {
+	return pubID + ":" + kind
 }
 
 // subscribeTrack assina uma track explícita do publisher (video, screen ou
@@ -974,7 +974,7 @@ func (p *Peer) subscribeTrack(pub *Peer, kind string) error {
 		return ErrVoiceRoomClosed
 	}
 	if !p.slotsReady {
-		p.pendingVideoSubs[videoSubscriptionKey(pub, kind)] = pendingVideoSubscription{
+		p.pendingVideoSubs[videoSubscriptionKey(pub.userID, kind)] = pendingVideoSubscription{
 			pub:  pub,
 			kind: kind,
 		}
@@ -1020,6 +1020,15 @@ func (p *Peer) assignSlot(pub *Peer, kind string) error {
 
 	p.mu.Unlock()
 
+	// O publisher pode ter saído desde que a track foi resolvida. removePeer o
+	// tira da sala antes de liberar os slots que ele ocupa: ou este já foi
+	// liberado, ou a saída é visível aqui. Sem isso o slot ficaria preso a um
+	// peer fechado até o fim da call.
+	if p.room.peer(pub.userID) != pub {
+		p.releaseFrom(pub, kind)
+		return ErrVoiceNotFound
+	}
+
 	p.sendRouteUpdates(updates)
 
 	if isVideoKind(kind) {
@@ -1049,18 +1058,15 @@ func (p *Peer) findSlotFor(owner *Peer, kind string) *slot {
 	return nil
 }
 
-// releaseSlot para de forwardar a track do publisher (o slot fica vazio).
+// releaseSlot para de forwardar a track do publisher (o slot fica vazio). Vale
+// para o usuário, não para uma entrada dele na call.
 func (p *Peer) releaseSlot(pubID, kind string) {
-	pub := p.room.peer(pubID) // resolve ANTES de p.mu (evita p.mu → r.mu)
-
 	p.mu.Lock()
 	before := p.slotRoutesLocked(routeScopeForKind(kind))
-	if pub != nil {
-		delete(p.pendingVideoSubs, videoSubscriptionKey(pub, kind))
-		for _, s := range p.slotPoolLocked(kind) {
-			if s.owner == pub && s.kind == kind {
-				s.release()
-			}
+	delete(p.pendingVideoSubs, videoSubscriptionKey(pubID, kind))
+	for _, s := range p.slotPoolLocked(kind) {
+		if s.owner != nil && s.owner.userID == pubID && s.kind == kind {
+			s.release()
 		}
 	}
 	updates := p.routeUpdatesLocked(before)
@@ -1391,13 +1397,19 @@ func (p *Peer) sendRouteUpdates(updates []any) {
 }
 
 // releaseAllFrom libera todos os slots do subscriber que forwardam do
-// publisher (vídeo + áudio) — usado quando o publisher sai da sala.
+// publisher (vídeo + áudio) e cancela as assinaturas pendentes dele — usado
+// quando o publisher sai da sala.
 func (p *Peer) releaseAllFrom(pub *Peer) {
 	if pub == nil {
 		return
 	}
 	p.mu.Lock()
 	before := p.slotRoutesLocked(routeScopeAll)
+	for key, sub := range p.pendingVideoSubs {
+		if sub.pub == pub {
+			delete(p.pendingVideoSubs, key)
+		}
+	}
 	for _, s := range p.videoSlots {
 		if s.owner == pub {
 			s.release()
@@ -1428,7 +1440,7 @@ func (p *Peer) releaseFrom(pub *Peer, kind string) {
 
 	p.mu.Lock()
 	before := p.slotRoutesLocked(routeScopeForKind(kind))
-	delete(p.pendingVideoSubs, videoSubscriptionKey(pub, kind))
+	delete(p.pendingVideoSubs, videoSubscriptionKey(pub.userID, kind))
 	for _, s := range p.slotPoolLocked(kind) {
 		if s.owner == pub && s.kind == kind {
 			s.release()
