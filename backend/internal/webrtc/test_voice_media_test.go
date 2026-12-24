@@ -3,6 +3,7 @@ package webrtc
 import (
 	"encoding/binary"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -406,4 +407,40 @@ func countPLIs(pub *publication) *atomic.Int64 {
 		}
 	}()
 	return count
+}
+
+// Um offer que só o pion recusa volta como voice-invalid-sdp: com
+// voice-not-found o cliente continuaria esperando o voice_answer.
+func TestRefusedOfferSaysSo(t *testing.T) {
+	h := newVoiceTestHarness(t)
+	a := h.joinCurrent("user-a")
+	offer, err := a.pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	var kept []string
+	for line := range strings.SplitSeq(offer.SDP, "\r\n") {
+		if !strings.HasPrefix(line, "a=ice-ufrag:") {
+			kept = append(kept, line)
+		}
+	}
+	if err := h.m.ClientOffer(h.channel, a.userID, a.clientID, strings.Join(kept, "\r\n")); err != nil {
+		t.Fatalf("ClientOffer: %v", err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case event := <-a.events:
+			refused, ok := event.(VoiceError)
+			if !ok {
+				continue
+			}
+			if refused.Code != CodeVoiceInvalidSDP || refused.Message != ErrVoiceInvalidSDP.Error() {
+				t.Fatalf("erro = %+v, esperado %s", refused, CodeVoiceInvalidSDP)
+			}
+			return
+		case <-timeout:
+			t.Fatal("o offer recusado ficou sem resposta")
+		}
+	}
 }

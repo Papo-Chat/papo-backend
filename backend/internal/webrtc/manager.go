@@ -422,13 +422,24 @@ func (m *Manager) ClientOffer(channelID, userID, clientID, sdp string) error {
 	cameraOn, screenOn := peer.mediaIntent()
 
 	return peer.enqueue(func() error {
-		return peer.handleOffer(
+		return refusedSDP(peer.handleOffer(
 			clientID,
 			sdp,
 			cameraOn,
 			screenOn,
-		)
+		))
 	})
+}
+
+// refusedSDP dá o código voice-invalid-sdp a uma SDP que passou na validação e o
+// pion recusou. Sem código, o erro chegava como voice-not-found, que os clientes
+// ignoram, e quem mandou o offer esperava uma resposta que não vinha.
+func refusedSDP(err error) error {
+	if err == nil || voiceErrorCode(err) != "" {
+		return err
+	}
+	utils.Warnf("webrtc: SDP recusada: %v", err)
+	return ErrVoiceInvalidSDP
 }
 
 // ClientAnswer processa a resposta SDP do cliente a uma renegociação
@@ -444,7 +455,7 @@ func (m *Manager) ClientAnswer(channelID, userID, clientID, sdp string) error {
 	if err := validateSDP(sdp, m.cfg, false); err != nil {
 		return err
 	}
-	return peer.enqueue(func() error { return peer.handleAnswer(sdp) })
+	return peer.enqueue(func() error { return refusedSDP(peer.handleAnswer(sdp)) })
 }
 
 // AddICECandidate entrega um candidate trickle de ICE do cliente.
