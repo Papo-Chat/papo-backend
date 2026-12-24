@@ -88,6 +88,9 @@ type Manager struct {
 
 	mu    sync.RWMutex
 	rooms map[string]*Room
+	// events guarda a fila de cada canal que já teve sala. Não encolhe: são poucos
+	// bytes por canal de voz.
+	events map[string]*eventQueue
 
 	limiterMu sync.Mutex
 	limiters  map[string]*userLimiters
@@ -134,6 +137,7 @@ func NewManager(cfg *config.Config, s Signaler) *Manager {
 		cfg:       cfg,
 		signaler:  s,
 		rooms:     make(map[string]*Room),
+		events:    make(map[string]*eventQueue),
 		limiters:  make(map[string]*userLimiters),
 		userRooms: make(map[string]map[string]struct{}),
 		ssrcOwner: make(map[uint32]ssrcOwner),
@@ -245,7 +249,12 @@ func (m *Manager) createRoom(channelID string) *Room {
 	if existing := m.rooms[channelID]; existing != nil {
 		return existing
 	}
-	room := newRoom(m, channelID)
+	events := m.events[channelID]
+	if events == nil {
+		events = &eventQueue{}
+		m.events[channelID] = events
+	}
+	room := newRoom(m, channelID, events)
 	m.rooms[channelID] = room
 	return room
 }

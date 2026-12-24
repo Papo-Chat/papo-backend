@@ -103,7 +103,8 @@ func slotRoom(t *testing.T) (*Manager, *Room, *Peer) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
 	room := &Room{
-		m: m, channelID: "voice-channel", peers: make(map[string]*Peer), scores: make(map[string]float64),
+		events: &eventQueue{},
+		m:      m, channelID: "voice-channel", peers: make(map[string]*Peer), scores: make(map[string]float64),
 		lastAudioActivity: make(map[string]time.Time), tickerStop: make(chan struct{}),
 	}
 	sub := newPeer(m, room, "sub", "sub-client")

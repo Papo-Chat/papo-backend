@@ -346,3 +346,100 @@ func TestDeadConnectionInAnotherChannelIsReplaced(t *testing.T) {
 		t.Fatal("o usuário ficou nas duas salas")
 	}
 }
+
+// O voice_leave entra na fila antes de alguém poder entrar de novo na sala.
+func TestLeaveIsQueuedBeforeAnyoneCanJoin(t *testing.T) {
+	m, room, _ := eventRoom(t)
+	room.events.mu.Lock() // removePeer para ao pôr o voice_leave na fila
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		room.removePeer(room.peer("u"))
+	}()
+	for m.userRoomCount("u") != 0 {
+		time.Sleep(time.Millisecond)
+	}
+	free := false
+	for deadline := time.Now().Add(50 * time.Millisecond); time.Now().Before(deadline) && !free; {
+		if free = room.mu.TryLock(); free {
+			room.mu.Unlock()
+		}
+	}
+	room.events.mu.Unlock()
+	<-left
+	if free {
+		t.Fatal("a sala aceitava entradas antes de o voice_leave estar na fila")
+	}
+}
+
+// Com o banco fora, a sala vazia fecha antes de o voice_leave sair. Quem volta entra
+// numa sala nova, e o voice_leave antigo ainda vem antes da entrada nova.
+func TestLeaveOfAClosedRoomComesBeforeTheNextOne(t *testing.T) {
+	m, room, log := eventRoom(t)
+	old := room.peer("u")
+	m.cfg.VoiceRoomCleanupGrace = time.Millisecond
+	release := stallAudience(t, m, room)
+	room.removePeer(old)
+	for deadline := time.Now().Add(5 * time.Second); m.getRoom("ch") != nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("a sala vazia não fechou")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := m.Join("ch", "u", "conn", ReceiveSlotsRequest{}); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond) // uma fila própria da sala nova já teria enviado
+	release()
+	settle(t, m.getRoom("ch"))
+	settle(t, room)
+
+	events := log.take()
+	leave, isLeave := events[0].(VoiceLeave)
+	if !isLeave || leave.PeerID != old.id {
+		t.Fatalf("primeiro evento = %+v, esperado o voice_leave da sala fechada", events[0])
+	}
+	if _, isJoined := events[1].(VoiceJoined); !isJoined {
+		t.Fatalf("segundo evento = %+v, esperado o voice_joined", events[1])
+	}
+}
+
+// Quem perde connect_voice enquanto a entrada espera a conexão antiga não fica.
+func TestPermissionLostWhileJoiningEndsTheCall(t *testing.T) {
+	m, room, log := eventRoom(t)
+	m.signaler.ClientAnswers = func(string) bool {
+		m.signaler.VoiceAudience = func(string) (map[string]bool, error) { return map[string]bool{}, nil }
+		room.recheckAccess()
+		settle(t, room)
+		return false
+	}
+	if err := m.Join("ch", "u", "conn-2", ReceiveSlotsRequest{}); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	settle(t, room)
+	if room.hasPeer("u") {
+		t.Fatal("quem perdeu a permissão ficou na call")
+	}
+	refusals := 0
+	for _, event := range log.take() {
+		if refused, ok := event.(VoiceError); ok && refused.Code == CodeVoiceForbidden {
+			refusals++
+		}
+	}
+	if refusals != 2 { // a conexão antiga e a nova
+		t.Fatalf("%d avisos de voice-forbidden, esperado 2", refusals)
+	}
+}
+
+// Sem resposta do banco ao encerrar, ninguém é tirado por falta de permissão.
+func TestNobodyIsRemovedWithoutAnAnswer(t *testing.T) {
+	m, room, _ := eventRoom(t)
+	m.stopped.Store(true)
+	defer m.stopped.Store(false)
+	m.signaler.VoiceAudience = func(string) (map[string]bool, error) { return nil, errors.New("sem banco") }
+	room.recheckAccess()
+	settle(t, room)
+	if !room.hasPeer("u") {
+		t.Fatal("quem estava na call foi tirado sem o banco responder")
+	}
+}

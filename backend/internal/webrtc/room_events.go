@@ -33,7 +33,9 @@ type roomEvent struct {
 	noAudience bool
 }
 
-// eventQueue é a fila de uma sala. O valor zero está pronto para uso.
+// eventQueue é a fila de um canal. O valor zero está pronto para uso. Pertence ao
+// canal e não à sala: com o banco fora, o voice_leave de quem esvaziou uma sala pode
+// ainda esperar quando a pessoa volta e outra sala é criada no lugar.
 type eventQueue struct {
 	mu      sync.Mutex // folha: nenhum outro lock é tomado com ele
 	waiting []roomEvent
@@ -42,7 +44,7 @@ type eventQueue struct {
 
 // enqueue põe um evento na fila.
 func (r *Room) enqueue(event roomEvent) {
-	q := &r.events
+	q := r.events
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.waiting = append(q.waiting, event)
@@ -52,9 +54,9 @@ func (r *Room) enqueue(event roomEvent) {
 	}
 }
 
-// sendEvents esvazia a fila. Só há um por sala.
+// sendEvents esvazia a fila. Só há um por canal.
 func (r *Room) sendEvents() {
-	q := &r.events
+	q := r.events
 	for {
 		q.mu.Lock()
 		batch := q.waiting
@@ -66,7 +68,8 @@ func (r *Room) sendEvents() {
 		}
 		q.mu.Unlock()
 
-		// Uma consulta serve a todos os que já esperavam.
+		// Uma consulta serve a todos os que já esperavam. Ela vem depois de todos
+		// entrarem na fila: a entrada de alguém conta com isso (checkAccess).
 		var allowed map[string]bool
 		known := false
 		for _, event := range batch {
@@ -228,18 +231,34 @@ func (r *Room) notifyClosed(userID string) {
 // consulta o mesmo que a audiência, com as mesmas novas tentativas.
 func (r *Room) recheckAccess() {
 	r.enqueue(roomEvent{noAudience: true, send: func(map[string]bool) {
-		// Antes da consulta: quem entra durante ela já foi checado no voice_join, e
+		// Antes da consulta: quem entra durante ela é checado pela própria entrada, e
 		// pode não estar na resposta.
-		peers := r.peerList()
-		if len(peers) == 0 {
-			return
-		}
-		allowed := r.audience()
-		for _, peer := range peers {
-			if !allowed[peer.userID] {
-				peer.sendError(ErrVoiceForbidden)
-				r.removePeer(peer)
-			}
+		if peers := r.peerList(); len(peers) > 0 {
+			r.removeForbidden(peers, r.audience())
 		}
 	}})
+}
+
+// checkAccess confere de novo a permissão de quem acabou de entrar. A checagem do
+// voice_join vem antes, e a entrada pode esperar segundos pela resposta de uma conexão
+// antiga: quem perdesse a permissão nesse meio tempo ficaria na call, porque
+// recheckAccess ainda não o via na sala. O caller segura r.mu, com o peer já nela.
+func (r *Room) checkAccess(peer *Peer) {
+	r.enqueue(roomEvent{send: func(allowed map[string]bool) {
+		r.removeForbidden([]*Peer{peer}, allowed)
+	}})
+}
+
+// removeForbidden tira da sala os peers que não estão em allowed. Sem uma resposta
+// do banco (ver audience), não tira ninguém.
+func (r *Room) removeForbidden(peers []*Peer, allowed map[string]bool) {
+	if r.m.signaler.VoiceAudience == nil || r.m.stopped.Load() {
+		return
+	}
+	for _, peer := range peers {
+		if !allowed[peer.userID] {
+			peer.sendError(ErrVoiceForbidden)
+			r.removePeer(peer)
+		}
+	}
 }

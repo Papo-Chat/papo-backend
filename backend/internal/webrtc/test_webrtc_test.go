@@ -27,18 +27,29 @@ func testManager(t *testing.T, cfg *config.Config) *Manager {
 			VoiceMaxRoomPeers: 25,
 		}
 	}
-	return &Manager{
+	m := &Manager{
 		cfg: cfg,
 		signaler: Signaler{
 			SendToUser:       func(userID string, event any) {},
 			BroadcastToUsers: func(allowed map[string]bool, event any) {},
-			VoiceAudience:    func(channelID string) (map[string]bool, error) { return nil, nil },
 		},
 		rooms:     make(map[string]*Room),
+		events:    make(map[string]*eventQueue),
 		limiters:  make(map[string]*userLimiters),
 		userRooms: make(map[string]map[string]struct{}),
 		ssrcOwner: make(map[uint32]ssrcOwner),
 	}
+	// Todos têm connect_voice: quem está na sala está na audiência.
+	m.signaler.VoiceAudience = func(channelID string) (map[string]bool, error) {
+		allowed := make(map[string]bool)
+		if room := m.getRoom(channelID); room != nil {
+			for _, peer := range room.peerList() {
+				allowed[peer.userID] = true
+			}
+		}
+		return allowed, nil
+	}
+	return m
 }
 
 func TestSFUIceServersExcludeTURN(t *testing.T) {
@@ -366,6 +377,7 @@ func TestStableSelectLockedInitialSelection(t *testing.T) {
 	m := testManager(t, &config.Config{VoiceAudioSlots: 2})
 
 	r := &Room{
+		events:            &eventQueue{},
 		m:                 m,
 		channelID:         "ch1",
 		peers:             make(map[string]*Peer),
@@ -399,6 +411,7 @@ func TestStableSelectLockedInitialSelection(t *testing.T) {
 
 func TestStableSelectLockedHysteresis(t *testing.T) {
 	r := &Room{
+		events:            &eventQueue{},
 		lastAudioActivity: make(map[string]time.Time),
 	}
 
@@ -433,6 +446,7 @@ func TestStableSelectLockedHysteresis(t *testing.T) {
 
 func TestStableSelectLockedSwitchesAboveMargin(t *testing.T) {
 	r := &Room{
+		events:            &eventQueue{},
 		lastAudioActivity: make(map[string]time.Time),
 	}
 
@@ -466,6 +480,7 @@ func TestStableSelectLockedSwitchesAboveMargin(t *testing.T) {
 
 func TestStableSelectLockedInactiveChallengerDoesNotReplace(t *testing.T) {
 	r := &Room{
+		events:            &eventQueue{},
 		lastAudioActivity: make(map[string]time.Time),
 	}
 
@@ -501,6 +516,7 @@ func TestActiveSpeakerCandidatesDoesNotPromoteStaleNonIncumbent(t *testing.T) {
 	now := time.Now()
 
 	r := &Room{
+		events: &eventQueue{},
 		scores: map[string]float64{
 			"a": -20,
 			"c": -10,
@@ -841,6 +857,7 @@ func TestIncomingAudioStartsFanoutBeforeTopK(t *testing.T) {
 		m := testManager(t, nil)
 
 		r := &Room{
+			events:     &eventQueue{},
 			m:          m,
 			channelID:  "ch",
 			peers:      make(map[string]*Peer),
@@ -883,7 +900,7 @@ func startedFanout(track *webrtc.TrackRemote) *fanout {
 
 func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	m := testManager(t, nil)
-	r := &Room{m: m, channelID: "ch", peers: make(map[string]*Peer), scores: make(map[string]float64), tickerStop: make(chan struct{})}
+	r := &Room{m: m, events: &eventQueue{}, channelID: "ch", peers: make(map[string]*Peer), scores: make(map[string]float64), tickerStop: make(chan struct{})}
 	pub := newPeer(m, r, "pub", "pub-client")
 	sub := newPeer(m, r, "sub", "sub-client")
 	defer sub.close()
@@ -1084,11 +1101,12 @@ func TestRenegWorkerSurfacesErrors(t *testing.T) {
 			VoiceAudience:    func(channelID string) (map[string]bool, error) { return nil, nil },
 		},
 		rooms:     make(map[string]*Room),
+		events:    make(map[string]*eventQueue),
 		limiters:  make(map[string]*userLimiters),
 		userRooms: make(map[string]map[string]struct{}),
 		ssrcOwner: make(map[uint32]ssrcOwner),
 	}
-	room := &Room{m: m, channelID: "test-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "test-channel"}
 
 	peer := newPeer(m, room, "user-1", "conn-1")
 	defer peer.close()
@@ -1223,7 +1241,7 @@ func TestReleaseAllFromPublishesAudioRoutes(t *testing.T) {
 		events <- event
 	}
 
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	pub := &Peer{userID: "publisher-user"}
 	sub := &Peer{
 		m:               m,
@@ -1282,6 +1300,7 @@ func TestSetMutedEvictsActiveSpeakerImmediately(t *testing.T) {
 
 	peer := &Peer{userID: "speaker"}
 	r := &Room{
+		events:            &eventQueue{},
 		m:                 m,
 		channelID:         "voice-channel",
 		peers:             map[string]*Peer{"speaker": peer},
@@ -1388,7 +1407,7 @@ func TestAsyncErrorCarriesChannelAndPeer(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
 
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	peer := newPeer(m, room, "user", "conn")
 	defer peer.close()
 
@@ -1417,7 +1436,7 @@ func TestClosedPeerSendsNothing(t *testing.T) {
 	m := testManager(t, &config.Config{VoiceAudioSlots: 1})
 	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
 
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	pub := &Peer{userID: "publisher-user"}
 	sub := newPeer(m, room, "subscriber-user", "subscriber-client")
 	sub.audioSlots = []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0"), owner: pub, kind: "audio"}}
@@ -1483,7 +1502,7 @@ func TestVideoRoutesFollowSlotAssignments(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(clientID string, event any) { events <- event }
 
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
 	sub.videoSlots = []*slot{
@@ -1591,7 +1610,7 @@ func TestRoomClosedErrorCarriesChannel(t *testing.T) {
 // áudio do peer que ficou deixava de contar para o active speaker.
 func TestUnregisterSSRCKeepsOtherPeer(t *testing.T) {
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	leaving := &Peer{room: room, userID: "leaving"}
 	staying := &Peer{room: room, userID: "staying"}
 

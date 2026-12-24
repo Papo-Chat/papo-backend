@@ -19,7 +19,7 @@ func TestVideoRouteCSRCUniqueAcrossSlotsAndRebinds(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
 
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
 	sub.videoSlots = []*slot{
@@ -79,7 +79,7 @@ func TestVideoRouteCSRCUniqueAcrossSlotsAndRebinds(t *testing.T) {
 
 func TestVideoRouteCSRCSkipsKnownSSRCs(t *testing.T) {
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	p := newPeer(m, room, "sub", "sub-client")
 	defer p.close()
 
@@ -106,7 +106,7 @@ func TestVideoRouteCSRCSkipsKnownSSRCs(t *testing.T) {
 
 func TestVideoRouteCSRCExhaustionFailsClosed(t *testing.T) {
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	p := newPeer(m, room, "sub", "sub-client")
 	defer p.close()
 
@@ -132,7 +132,7 @@ func TestVideoRouteCSRCExhaustionFailsClosed(t *testing.T) {
 func TestDelayedForwarderWriteKeepsOldCSRC(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
@@ -201,7 +201,7 @@ func TestAudioAndVideoRouteSnapshotsDecoupled(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(_ string, ev any) { events <- ev }
 
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
 	sub.audioSlots = []*slot{{peer: sub, local: mustAudioTrack(t, "papo-audio-0")}}
@@ -300,7 +300,7 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: make(map[string]*Peer)}
 
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
@@ -379,7 +379,7 @@ func TestOfferSSRCsBoundedAcrossRepeatedOffers(t *testing.T) {
 
 	// Offers repetidos com SSRCs arbitrários substituem o conjunto sem crescer.
 	m := testManager(t, nil)
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel"}
 	p := newPeer(m, room, "sub", "sub-client")
 	defer p.close()
 

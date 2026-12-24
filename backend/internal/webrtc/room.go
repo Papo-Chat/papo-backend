@@ -54,19 +54,20 @@ type Room struct {
 	// Numera os cálculos de roteamento de áudio (ver audioSyncsLocked).
 	audioRevision uint64
 
-	events eventQueue // o que os leitores do canal ainda vão receber
+	events *eventQueue // o que os leitores do canal ainda vão receber
 
 	tickerStop chan struct{}
 	cleanup    *time.Timer
 }
 
-func newRoom(m *Manager, channelID string) *Room {
+func newRoom(m *Manager, channelID string, events *eventQueue) *Room {
 	r := &Room{
 		m:                 m,
 		channelID:         channelID,
 		peers:             make(map[string]*Peer),
 		scores:            make(map[string]float64),
 		lastAudioActivity: make(map[string]time.Time),
+		events:            events,
 		tickerStop:        make(chan struct{}),
 	}
 	go r.ticker()
@@ -538,6 +539,7 @@ func (r *Room) addPeer(userID, clientID string, want ReceiveSlotsRequest) error 
 	// notifica os demais leitores.
 	r.sendJoined(peer, clientID)
 	r.broadcastStateLocked(peer)
+	r.checkAccess(peer)
 	r.mu.Unlock()
 
 	r.cancelCleanup()
