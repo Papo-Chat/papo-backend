@@ -140,3 +140,32 @@ func TestStaleAudioSyncIsIgnored(t *testing.T) {
 		t.Fatal("um cálculo antigo tirou A dos slots de B")
 	}
 }
+
+// A rajada de candidates de um offer não consome a cota do mute, e a saída
+// nunca é recusada.
+func TestLeaveIsNeverRateLimited(t *testing.T) {
+	h := newVoiceTestHarness(t)
+	h.m.cfg.VoiceSignalRateLimit, h.m.cfg.VoiceSignalRateBurst = 10, 20
+	a := h.joinCurrent("user-a")
+	a.negotiate()
+	for i := 0; i < 40; i++ {
+		if err := h.m.AddICECandidate(h.channel, a.userID, a.clientID,
+			"candidate:1 1 udp 2130706431 192.0.2.1 5000 typ host", "0", 0); err != nil {
+			t.Fatalf("candidate %d: %v", i, err)
+		}
+	}
+	if err := h.m.SetMuted(h.channel, a.userID, a.clientID, false); err != nil {
+		t.Fatalf("SetMuted depois dos candidates: %v", err)
+	}
+
+	muted := false
+	for h.m.SetMuted(h.channel, a.userID, a.clientID, muted) == nil {
+		muted = !muted
+	}
+	if err := h.m.Leave(h.channel, a.userID, a.clientID); err != nil {
+		t.Fatalf("Leave com a cota esgotada: %v", err)
+	}
+	if h.m.getRoom(h.channel).hasPeer(a.userID) {
+		t.Fatal("o usuário continuou na sala depois de sair")
+	}
+}

@@ -105,8 +105,18 @@ type ssrcOwner struct {
 
 type userLimiters struct {
 	signal    *rate.Limiter
+	ice       *rate.Limiter
 	subscribe *rate.Limiter
 }
+
+// Os candidates ICE têm uma cota própria: o cliente envia dezenas de uma vez a
+// cada offer (um por interface, protocolo e servidor STUN/TURN) e, na cota da
+// sinalização, essa rajada fazia recusar o mute e a saída que vinham depois. O
+// burst fica abaixo da fila de renegociação do peer (64).
+const (
+	iceCandidateRate  = 20
+	iceCandidateBurst = 60
+)
 
 // manager é o manager global (mesmo padrão do hub: websocket/hub.go).
 // Nil até o main.go criar o manager; GetManager retorna nil nesse caso e os
@@ -208,6 +218,7 @@ func (m *Manager) limiterFor(userID string) *userLimiters {
 	if !ok {
 		l = &userLimiters{
 			signal:    rate.NewLimiter(rate.Limit(m.cfg.VoiceSignalRateLimit), m.cfg.VoiceSignalRateBurst),
+			ice:       rate.NewLimiter(iceCandidateRate, iceCandidateBurst),
 			subscribe: rate.NewLimiter(rate.Limit(m.cfg.VoiceSubscribeRateLimit), m.cfg.VoiceSubscribeRateBurst),
 		}
 		m.limiters[userID] = l
@@ -337,11 +348,10 @@ func (m *Manager) clientPeer(channelID, userID, clientID string) (*Room, *Peer, 
 	return room, peer, nil
 }
 
-// Leave remove o usuário da sala de voz do canal (saída explícita).
+// Leave remove o usuário da sala de voz do canal (saída explícita). Não passa
+// pelo rate limit: recusada, a saída deixaria o usuário na call, e o que se
+// repete é só a entrada, que já é limitada.
 func (m *Manager) Leave(channelID, userID, clientID string) error {
-	if err := m.checkSignal(userID); err != nil {
-		return err
-	}
 	room, peer, err := m.clientPeer(channelID, userID, clientID)
 	if err != nil {
 		return err
@@ -450,8 +460,8 @@ func (m *Manager) ClientAnswer(channelID, userID, clientID, sdp string) error {
 
 // AddICECandidate entrega um candidate trickle de ICE do cliente.
 func (m *Manager) AddICECandidate(channelID, userID, clientID, candidate, sdpMid string, sdpMLineIndex int) error {
-	if err := m.checkSignal(userID); err != nil {
-		return err
+	if !m.limiterFor(userID).ice.Allow() {
+		return ErrVoiceRateLimited
 	}
 	if err := validateCandidate(candidate); err != nil {
 		return err
