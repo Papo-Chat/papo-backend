@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 )
 
 // Um vídeo que ninguém assiste é lido assim mesmo: o que não é lido sai como
@@ -55,5 +56,47 @@ func TestReceiverReportsCarryLastSenderReport(t *testing.T) {
 	case <-withLSR:
 	case <-time.After(6 * time.Second):
 		t.Fatal("nenhum receiver report com LSR: o publisher não mede o RTT")
+	}
+}
+
+// Uma retransmissão que chega mais de 64 pacotes depois ainda é aceita.
+func TestLateRetransmissionIsAccepted(t *testing.T) {
+	kind := republishKinds()[1]
+	h := newVoiceTestHarness(t)
+	a := h.joinCurrent("user-a")
+	a.negotiate()
+	waitForConnected(t, a.pc)
+	kind.intent(h, a, true)
+	pub := publish(t, a, kind)
+	a.negotiate()
+
+	const lost, last = 50, 400
+	pub.write(1, freshMarker)
+	h.waitAnnounced(kind, a.userID, true)
+	peer := h.m.getRoom(h.channel).peer(a.userID)
+	fan := peer.fanoutFor(kind.kind, peer.trackOfKind(kind.kind))
+	tap := &forwarder{kind: "audio", fanout: fan, ch: make(chan *rtp.Packet, last), done: make(chan struct{})}
+	fan.subscribe(tap)
+
+	for seq := uint16(2); seq <= last; seq++ {
+		if seq != lost {
+			pub.write(seq, freshMarker)
+		}
+		if seq%20 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	pub.write(lost, freshMarker)
+
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case pkt := <-tap.ch:
+			if pkt.SequenceNumber == lost {
+				return
+			}
+		case <-timeout:
+			t.Fatal("a retransmissão atrasada foi descartada")
+		}
 	}
 }
