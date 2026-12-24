@@ -275,3 +275,75 @@ func TestVoiceJoinRefusedWhileTheOtherConnectionAnswers(t *testing.T) {
 		t.Fatal("a conexão em uso foi encerrada")
 	}
 }
+
+// Quem perde connect_voice durante a call sai dela na hora, por qualquer caminho, e
+// quem continua podendo fica. Antes ele seguia ouvindo e falando.
+func TestLosingConnectVoiceEndsTheCall(t *testing.T) {
+	type setup struct {
+		owner, user models.User
+		channel     models.ChannelSummary
+		role        models.Role
+	}
+	for name, revoke := range map[string]func(s setup) error{
+		"permissão do canal mudou": func(s setup) error {
+			_, err := services.UpdateChannelPermissions(testCtx(), s.owner.ID, s.channel.ID, s.role.ID, models.ChannelPermission{ReadChannel: true})
+			return err
+		},
+		"role saiu do canal": func(s setup) error {
+			return services.DeleteChannelRolePermission(testCtx(), s.owner.ID, s.channel.ID, s.role.ID)
+		},
+		"role saiu do usuário": func(s setup) error {
+			return services.RemoveUserRole(testCtx(), s.owner.ID, s.user.ID, s.role.ID)
+		},
+		"role excluída": func(s setup) error {
+			return services.DeleteRole(testCtx(), s.owner.ID, s.role.ID)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := setup{owner: newTestUser(t), user: newTestUser(t)}
+			_, s.channel = newVoiceTestServerChannel(t, &s.owner.ID)
+			var err error
+			if s.role, err = storage.CreateRole(testCtx(), "role_"+randHex(8), nil, models.RolePermissions{}); err != nil {
+				t.Fatalf("CreateRole: %v", err)
+			}
+			other, err := storage.CreateRole(testCtx(), "role_"+randHex(8), nil, models.RolePermissions{})
+			if err != nil {
+				t.Fatalf("CreateRole: %v", err)
+			}
+			for _, id := range []string{s.role.ID, other.ID} { // a outra mantém o canal restrito
+				if _, err := services.UpdateChannelPermissions(testCtx(), s.owner.ID, s.channel.ID, id, models.ChannelPermission{ReadChannel: true, ConnectVoice: true}); err != nil {
+					t.Fatalf("UpdateChannelPermissions: %v", err)
+				}
+			}
+			if _, err := storage.AssignUserRole(testCtx(), s.user.ID, s.role.ID); err != nil {
+				t.Fatalf("AssignUserRole: %v", err)
+			}
+
+			hub := newWSHub(t)
+			srv := newWSTestServer(t, hub, nil)
+			m := setupVoiceManager(t, hub)
+			join := `{"type":"voice_join","channel_id":"` + s.channel.ID + `"}`
+			staying, leaving := srv.dial(t, s.owner.ID), srv.dial(t, s.user.ID)
+			sendRaw(t, staying, join)
+			readVoiceEvent(t, staying, "voice_joined")
+			sendRaw(t, leaving, join)
+			readVoiceEvent(t, leaving, "voice_joined")
+
+			if err := revoke(s); err != nil {
+				t.Fatalf("revoke: %v", err)
+			}
+			if event := readVoiceEvent(t, leaving, "error"); event.Code == nil || *event.Code != "voice-forbidden" {
+				t.Fatalf("erro = %+v, esperado voice-forbidden", event)
+			}
+			if event := readVoiceEvent(t, leaving, "voice_leave"); event.UserID != s.user.ID {
+				t.Fatalf("voice_leave = %+v, esperado o de quem perdeu a permissão", event)
+			}
+			if event := readVoiceEvent(t, staying, "voice_leave"); event.UserID != s.user.ID {
+				t.Fatalf("voice_leave = %+v, esperado o de quem perdeu a permissão", event)
+			}
+			if got := m.UserVoiceChannels(s.owner.ID); len(got) != 1 {
+				t.Fatal("quem ainda podia ficar também saiu da call")
+			}
+		})
+	}
+}

@@ -493,6 +493,7 @@ func UpdateChannelPermissions(ctx context.Context, actorID, channelID, roleID st
 	if _, err := storage.UpdateChannelPermissions(ctx, channelID, roleID, permission); err != nil {
 		return models.ChannelPermission{}, err
 	}
+	recheckVoiceAccess(channelID)
 
 	RecordAudit(ctx, AuditEntry{
 		ActorID:    actorID,
@@ -526,6 +527,7 @@ func DeleteChannelRolePermission(ctx context.Context, actorID, channelID, roleID
 		if errors.Is(err, storage.ErrNotFound) { return ErrChannelNotFound }
 		return err
 	}
+	recheckVoiceAccess(channelID)
 
 	RecordAudit(ctx, AuditEntry{
 		ActorID: actorID, Action: ActionChannelPermUpdate,

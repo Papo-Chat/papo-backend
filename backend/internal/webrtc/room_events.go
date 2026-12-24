@@ -29,8 +29,8 @@ const (
 type roomEvent struct {
 	// send monta e envia o evento. Roda sem locks.
 	send func(allowed map[string]bool)
-	// unicast não precisa da audiência, e allowed vem nil.
-	unicast bool
+	// noAudience: send não usa a audiência, e allowed vem nil.
+	noAudience bool
 }
 
 // eventQueue é a fila de uma sala. O valor zero está pronto para uso.
@@ -70,7 +70,7 @@ func (r *Room) sendEvents() {
 		var allowed map[string]bool
 		known := false
 		for _, event := range batch {
-			if event.unicast {
+			if event.noAudience {
 				event.send(nil)
 				continue
 			}
@@ -168,7 +168,7 @@ func (r *Room) sendJoined(peer *Peer, clientID string) {
 		}
 		return nil
 	})
-	r.enqueue(roomEvent{unicast: true, send: func(map[string]bool) {
+	r.enqueue(roomEvent{noAudience: true, send: func(map[string]bool) {
 		defer close(joined)
 		if r.m.signaler.SendToClient == nil {
 			return
@@ -214,12 +214,32 @@ func (r *Room) broadcastLeave(peer *Peer) {
 // dele, então leva o canal: sem ele, um cliente em call em outro canal não sabia
 // se o aviso era da call dele.
 func (r *Room) notifyClosed(userID string) {
-	r.enqueue(roomEvent{unicast: true, send: func(map[string]bool) {
+	r.enqueue(roomEvent{noAudience: true, send: func(map[string]bool) {
 		r.m.signaler.SendToUser(userID, VoiceError{
 			Type:      "error",
 			Message:   "sala de voz encerrada",
 			Code:      CodeVoiceRoomClosed,
 			ChannelID: r.channelID,
 		})
+	}})
+}
+
+// recheckAccess tira da sala quem não pode mais estar nela. Passa pela fila porque
+// consulta o mesmo que a audiência, com as mesmas novas tentativas.
+func (r *Room) recheckAccess() {
+	r.enqueue(roomEvent{noAudience: true, send: func(map[string]bool) {
+		// Antes da consulta: quem entra durante ela já foi checado no voice_join, e
+		// pode não estar na resposta.
+		peers := r.peerList()
+		if len(peers) == 0 {
+			return
+		}
+		allowed := r.audience()
+		for _, peer := range peers {
+			if !allowed[peer.userID] {
+				peer.sendError(ErrVoiceForbidden)
+				r.removePeer(peer)
+			}
+		}
 	}})
 }

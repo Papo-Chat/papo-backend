@@ -683,6 +683,18 @@ func (m *Manager) UserOffline(userID string) {
 	m.limiterMu.Unlock()
 }
 
+// RecheckAccess tira das calls quem perdeu connect_voice. Chame depois de mudar
+// permissões: do canal, ou de todos com channelID vazio. Não espera a checagem.
+func (m *Manager) RecheckAccess(channelID string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id, room := range m.rooms {
+		if channelID == "" || id == channelID {
+			room.recheckAccess()
+		}
+	}
+}
+
 // DestroyRoom destrói a sala de voz do canal (canal de voz excluído): fecha
 // todas as PeerConnections e notifica os membros (error voice-room-closed +
 // voice_leave). Chamado por services.DeleteChannel.
