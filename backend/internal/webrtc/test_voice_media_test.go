@@ -148,3 +148,27 @@ func TestTimestampMovesForwardAcrossSources(t *testing.T) {
 		}
 	}
 }
+
+// Cada ouvinte recebe a sua cópia das extensões RTP: os interceptors gravam nelas
+// o número TWCC da conexão de cada um.
+func TestListenersDoNotShareExtensions(t *testing.T) {
+	const id = 3
+	fan := newFanout(nil)
+	listeners := make([]*forwarder, 2)
+	for i := range listeners {
+		listeners[i] = &forwarder{kind: "audio", fanout: fan, ch: make(chan *rtp.Packet, 1), done: make(chan struct{})}
+		fan.subscribe(listeners[i])
+	}
+	pkt := &rtp.Packet{Header: rtp.Header{Version: 2}}
+	if err := pkt.SetExtension(id, []byte{0, 0}); err != nil {
+		t.Fatalf("SetExtension: %v", err)
+	}
+	fan.distribute(pkt)
+	first, second := <-listeners[0].ch, <-listeners[1].ch
+	if err := first.SetExtension(id, []byte{0, 9}); err != nil {
+		t.Fatalf("SetExtension: %v", err)
+	}
+	if got := second.GetExtension(id); got[1] != 0 {
+		t.Fatalf("um ouvinte recebeu o número TWCC do outro: %v", got)
+	}
+}

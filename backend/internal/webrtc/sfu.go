@@ -3,6 +3,7 @@ package webrtc
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -399,6 +400,11 @@ func (f *fanout) distribute(pkt *rtp.Packet) {
 		p := pkt
 		if subCount > 1 {
 			p = cloneRTPPacket(pkt)
+			if !isVideoKind(s.kind) {
+				// Os interceptors de cada subscriber gravam o número TWCC dele
+				// nesta slice; writeRTP a descarta no vídeo.
+				p.Extensions = slices.Clone(pkt.Extensions)
+			}
 		}
 
 		select {
