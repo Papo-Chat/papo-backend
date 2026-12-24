@@ -172,3 +172,67 @@ func TestListenersDoNotShareExtensions(t *testing.T) {
 		t.Fatalf("um ouvinte recebeu o número TWCC do outro: %v", got)
 	}
 }
+
+// Payloads VP8 de teste. O primeiro byte é o descritor, contado pelo cliente; o
+// segundo diz se o frame é um keyframe (bit 0 em zero).
+const (
+	keyframeMarker     = 0x10
+	lateKeyframeMarker = 0x30 // também início de frame, com o bit N
+)
+
+func writeVP8(pub *publication, seq uint16, marker byte, keyframe bool) {
+	tag := byte(1)
+	if keyframe {
+		tag = 0
+	}
+	_ = pub.track.WriteRTP(&rtp.Packet{
+		Header:  rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(seq) * 1500},
+		Payload: []byte{marker, tag, 0x9d, 0x01, 0x2a},
+	})
+}
+
+// cameraRoom monta A com a câmera ligada e um keyframe já lido, e B sem assinar.
+func cameraRoom(t *testing.T) (*voiceTestHarness, *voiceTestClient, *voiceTestClient, *publication, republishKind) {
+	t.Helper()
+	kind := republishKinds()[0]
+	h := newVoiceTestHarness(t)
+	a, b := h.joinCurrent("user-a"), h.joinCurrent("user-b")
+	a.negotiate()
+	b.negotiate()
+	waitForConnected(t, a.pc)
+	waitForConnected(t, b.pc)
+	kind.intent(h, a, true)
+	pub := publish(t, a, kind)
+	a.negotiate()
+	writeVP8(pub, 1, keyframeMarker, true)
+	h.waitAnnounced(kind, a.userID, true)
+	h.waitDrained(a, kind.kind, 1)
+	return h, a, b, pub, kind
+}
+
+// O início de um keyframe que chega retransmitido, depois de o resto do frame ter
+// sido descartado, não encerra a espera: o vídeo continuaria indecifrável, e sem
+// ninguém pedindo outro keyframe.
+func TestLateKeyframeStartDoesNotEndTheWait(t *testing.T) {
+	h, a, b, pub, kind := cameraRoom(t)
+	if err := h.m.Subscribe(h.channel, b.userID, b.clientID, a.userID, kind.kind); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	const lost, last = 10, 200
+	for seq := uint16(2); seq <= last; seq++ {
+		if seq != lost {
+			writeVP8(pub, seq, keyframeMarker, false)
+		}
+		if seq%20 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	h.waitDrained(a, kind.kind, last)
+	writeVP8(pub, lost, lateKeyframeMarker, true)
+	time.Sleep(100 * time.Millisecond)
+	writeVP8(pub, last+1, keyframeMarker, true)
+	b.waitCount("o keyframe novo não chegou", kind.prefix, keyframeMarker, 1)
+	if got := b.count(kind.prefix, lateKeyframeMarker); got != 0 {
+		t.Fatal("o início retransmitido de um keyframe descartado foi encaminhado")
+	}
+}

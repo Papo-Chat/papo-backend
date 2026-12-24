@@ -153,6 +153,8 @@ type forwarder struct {
 
 	wasMuted          bool
 	waitingKeyframe   bool
+	newestSeq         uint16 // pacote de vídeo mais novo que já passou por aqui
+	hasNewestSeq      bool
 	lastKeyframePLIAt time.Time
 	resyncNeeded      atomic.Bool
 }
@@ -240,6 +242,10 @@ func (f *forwarder) run() {
 				f.lastKeyframePLIAt = time.Time{}
 			}
 
+			// Um início de keyframe retransmitido não serve a quem espera um: o
+			// resto daquele frame já foi descartado.
+			late := isVideoKind(f.kind) && f.isLate(pkt.SequenceNumber)
+
 			// O mute vale só para o microfone. O áudio da tela ("screen_audio")
 			// tem faixa própria e segue sendo encaminhado com o mic mutado.
 			if f.kind == "audio" {
@@ -256,7 +262,7 @@ func (f *forwarder) run() {
 					f.wasMuted = false
 				}
 			} else if f.waitingKeyframe {
-				if !isVideoKeyframe(f.fanout.track, pkt) {
+				if late || !isVideoKeyframe(f.fanout.track, pkt) {
 					now := time.Now()
 					if f.lastKeyframePLIAt.IsZero() || now.Sub(f.lastKeyframePLIAt) >= 500*time.Millisecond {
 						f.lastKeyframePLIAt = now
@@ -284,6 +290,17 @@ func (f *forwarder) run() {
 			}
 		}
 	}
+}
+
+// isLate diz se um pacote mais novo que seq já passou por este forwarder. Só
+// olha até onde o SRTP ainda aceita um pacote atrasado: mais longe que isso, a
+// numeração do publisher é que mudou.
+func (f *forwarder) isLate(seq uint16) bool {
+	if f.hasNewestSeq && f.newestSeq-seq < srtpReplayWindow {
+		return true
+	}
+	f.newestSeq, f.hasNewestSeq = seq, true
+	return false
 }
 
 // fanout é o ÚNICO reader de uma TrackRemote do publisher: lê cada pacote uma
