@@ -132,7 +132,7 @@ func TestVideoRouteCSRCExhaustionFailsClosed(t *testing.T) {
 func TestDelayedForwarderWriteKeepsOldCSRC(t *testing.T) {
 	m := testManager(t, nil)
 	m.signaler.SendToClient = func(string, any) {}
-	room := &Room{m: m, channelID: "voice-channel"}
+	room := &Room{m: m, channelID: "voice-channel", peers: make(map[string]*Peer)}
 
 	sub := newPeer(m, room, "sub", "sub-client")
 	defer sub.close()
@@ -230,7 +230,7 @@ func TestAudioAndVideoRouteSnapshotsDecoupled(t *testing.T) {
 	}
 
 	// Mudar áudio só emite voice_audio_routes.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{audioTrack})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{audioTrack})
 	evs := drain()
 	if len(evs) != 1 {
 		t.Fatalf("setAudioSet emitiu %d eventos (%#v), esperado 1", len(evs), evs)

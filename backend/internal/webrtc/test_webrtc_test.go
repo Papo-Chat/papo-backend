@@ -895,23 +895,23 @@ func TestSameAudioSetRebindsChangedTrack(t *testing.T) {
 	f2 := startedFanout(track2)
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f1
+	pub.audioTrack, pub.fanouts["audio"] = track1, f1
 	pub.mu.Unlock()
 
 	s := &slot{peer: sub}
 	sub.audioSlots = []*slot{s}
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track1})
 	if s.src != track1 {
 		t.Fatal("primeira track não foi vinculada")
 	}
 
 	pub.mu.Lock()
-	pub.fanouts["audio"] = f2
+	pub.audioTrack, pub.fanouts["audio"] = track2, f2
 	pub.mu.Unlock()
 	f1.destroy()
 
 	// userID/top-K é idêntico; apenas TrackRemote mudou.
-	sub.setAudioSet([]string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
+	sub.setAudioSet(0, []string{"pub"}, []*Peer{pub}, []*webrtc.TrackRemote{track2})
 	if s.src != track2 {
 		t.Fatal("top-K igual impediu rebind da nova TrackRemote")
 	}
@@ -1467,6 +1467,10 @@ func cameraPublisher(t *testing.T, m *Manager, room *Room, userID string) *Peer 
 	pub.activeMidRole["1"] = roleCamera
 	pub.fanouts["video"] = startedFanout(track)
 	pub.mu.Unlock()
+	// Como em produção: só quem está na sala publica.
+	room.mu.Lock()
+	room.peers[userID] = pub
+	room.mu.Unlock()
 	return pub
 }
 

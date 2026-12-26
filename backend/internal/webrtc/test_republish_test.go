@@ -174,9 +174,8 @@ func (h *voiceTestHarness) waitDrained(c *voiceTestClient, kind string, wantSeq 
 		h.t.Fatalf("peer %s ausente", c.userID)
 	}
 	peer.mu.Lock()
-	track := peer.retainedTrackLocked(kind)
+	f := peer.fanouts[kind]
 	peer.mu.Unlock()
-	f := peer.fanoutFor(kind, track)
 	if f == nil {
 		h.t.Fatalf("fanout %s ausente", kind)
 	}
@@ -209,8 +208,7 @@ func republishRoom(t *testing.T, kind republishKind) (*voiceTestHarness, *voiceT
 	a.negotiate()
 	pub.send(staleMarker)
 	h.waitAnnounced(kind, a.userID, true)
-	// Sem assinante o reader de vídeo não começou: estes pacotes ficam no
-	// buffer do receiver.
+	// Pacotes da publicação anterior, lidos e descartados sem assinante.
 	time.Sleep(300 * time.Millisecond)
 	return h, a, b, pub
 }

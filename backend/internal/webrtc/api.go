@@ -62,6 +62,10 @@ func videoCodecCapability(name string) (webrtc.RTPCodecParameters, bool) {
 	}
 }
 
+// srtpReplayWindow é a janela de replay do SRTP, em pacotes (a mesma ordem do
+// libwebrtc, que usa 1024).
+const srtpReplayWindow = 1024
+
 // newSharedAPI monta a API compartilhada (D6/D9):
 //   - MediaEngine: opus (áudio) + codec de vídeo da sala (D6);
 //   - header extensions: audio-level (RFC 6464, detecção de active speaker) e
@@ -146,6 +150,13 @@ func newSharedAPI(cfg *config.Config, m *Manager) (*webrtcAPI, error) {
 	// e encerrado em Manager.Shutdown. Porta 0 desliga (portas efêmeras).
 	// Porta em uso → erro no boot (falha clara, não ICE flaky em runtime).
 	var settingEngine webrtc.SettingEngine
+
+	// Sem RTX, uma retransmissão usa o mesmo SSRC e SSN do pacote original, e a
+	// proteção de replay do SRTP só a aceita dentro desta janela. O default do
+	// pion (64 pacotes) é menor que um RTT numa transmissão de tela em alta
+	// taxa: a perda era pedida por NACK, chegava e era descartada.
+	settingEngine.SetSRTPReplayProtectionWindow(srtpReplayWindow)
+
 	var iceMux ice.UDPMux
 	if cfg.VoiceICEUDPPort > 0 {
 		mux, err := ice.NewMultiUDPMuxFromPort(cfg.VoiceICEUDPPort)

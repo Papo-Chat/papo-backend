@@ -3,6 +3,7 @@ package webrtc
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -67,12 +68,8 @@ func (s *slot) assignWithFanout(
 	// que já foi traduzido ainda pode sair, mas leva o CSRC da época anterior.
 	s.translator.begin(s.fwd)
 
-	// Para vídeo/screen, o fanout é criado de forma lazy. Inscreva e inicie o
-	// forwarder ANTES de liberar o reader da TrackRemote; assim o keyframe
-	// inicial não pode ser consumido pelo SFU sem nenhum subscriber conectado.
 	fanout.subscribe(s.fwd)
 	s.fwd.start()
-	fanout.start()
 }
 
 // release para de forwardar (slot fica vazio — sem pacotes, D5). O
@@ -156,6 +153,8 @@ type forwarder struct {
 
 	wasMuted          bool
 	waitingKeyframe   bool
+	newestSeq         uint16 // pacote de vídeo mais novo que já passou por aqui
+	hasNewestSeq      bool
 	lastKeyframePLIAt time.Time
 	resyncNeeded      atomic.Bool
 }
@@ -243,6 +242,10 @@ func (f *forwarder) run() {
 				f.lastKeyframePLIAt = time.Time{}
 			}
 
+			// Um início de keyframe retransmitido não serve a quem espera um: o
+			// resto daquele frame já foi descartado.
+			late := isVideoKind(f.kind) && f.isLate(pkt.SequenceNumber)
+
 			// O mute vale só para o microfone. O áudio da tela ("screen_audio")
 			// tem faixa própria e segue sendo encaminhado com o mic mutado.
 			if f.kind == "audio" {
@@ -259,7 +262,7 @@ func (f *forwarder) run() {
 					f.wasMuted = false
 				}
 			} else if f.waitingKeyframe {
-				if !isVideoKeyframe(f.fanout.track, pkt) {
+				if late || !isVideoKeyframe(f.fanout.track, pkt) {
 					now := time.Now()
 					if f.lastKeyframePLIAt.IsZero() || now.Sub(f.lastKeyframePLIAt) >= 500*time.Millisecond {
 						f.lastKeyframePLIAt = now
@@ -287,6 +290,17 @@ func (f *forwarder) run() {
 			}
 		}
 	}
+}
+
+// isLate diz se um pacote mais novo que seq já passou por este forwarder. Só
+// olha até onde o SRTP ainda aceita um pacote atrasado: mais longe que isso, a
+// numeração do publisher é que mudou.
+func (f *forwarder) isLate(seq uint16) bool {
+	if f.hasNewestSeq && f.newestSeq-seq < srtpReplayWindow {
+		return true
+	}
+	f.newestSeq, f.hasNewestSeq = seq, true
+	return false
 }
 
 // fanout é o ÚNICO reader de uma TrackRemote do publisher: lê cada pacote uma
@@ -322,10 +336,7 @@ func newFanout(track *webrtc.TrackRemote) *fanout {
 	return f
 }
 
-// start inicia o reader único da track uma única vez. Para áudio ele começa
-// imediatamente; para vídeo/screen apenas depois que o primeiro forwarder já
-// foi inscrito, evitando perder o keyframe inicial, ou quando a publicação
-// para (ver republish.go).
+// start inicia o reader único da track uma única vez (ver Peer.fanoutFor).
 func (f *fanout) start() {
 	f.startOnce.Do(func() {
 		go f.readLoop()
@@ -406,6 +417,11 @@ func (f *fanout) distribute(pkt *rtp.Packet) {
 		p := pkt
 		if subCount > 1 {
 			p = cloneRTPPacket(pkt)
+			if !isVideoKind(s.kind) {
+				// Os interceptors de cada subscriber gravam o número TWCC dele
+				// nesta slice; writeRTP a descarta no vídeo.
+				p.Extensions = slices.Clone(pkt.Extensions)
+			}
 		}
 
 		select {
@@ -524,6 +540,11 @@ func isH264RandomAccessPacket(payload []byte) bool {
 // Cada slot aceita pacotes apenas do forwarder atual (begin/end), acompanha o
 // maior SSN escrito (não o último, evitando regressão com pacotes fora de
 // ordem) e descarta pacotes anteriores à fronteira atual (base/guarding).
+//
+// O timestamp RTP também é remapeado quando a origem muda. Cada publisher
+// começa o seu num valor aleatório: sem isso, metade das trocas faria o stream
+// voltar no tempo, e o browser descarta todos os frames de um VP8 cujo
+// timestamp e PictureID voltaram, keyframes inclusive (vídeo preto).
 type ssnTranslator struct {
 	mu         sync.Mutex
 	current    *forwarder
@@ -536,6 +557,30 @@ type ssnTranslator struct {
 	// Enquanto guarding vale, pacotes que cairiam antes dele são descartados.
 	base     uint16
 	guarding bool
+
+	// Timestamp: tsOffset vale para toda a ocupação do slot; lastTS é o maior
+	// já escrito e lastAt o momento em que foi.
+	newSource bool
+	tsOffset  uint32
+	lastTS    uint32
+	lastAt    time.Time
+}
+
+// Limites do intervalo entre dois ocupantes de um slot, em tempo de mídia. O
+// máximo mantém o salto longe de 2^31 (6,6 h a 90 kHz), quando a comparação
+// circular o leria como uma volta no tempo.
+const (
+	minSourceGap = 20 * time.Millisecond
+	maxSourceGap = time.Hour
+)
+
+// rtpClockRate é o clock do timestamp RTP: 90 kHz em todos os codecs de vídeo
+// aceitos, 48 kHz no Opus.
+func rtpClockRate(kind string) int64 {
+	if isVideoKind(kind) {
+		return 90000
+	}
+	return 48000
 }
 
 // translatorGuardWindow limita por quantos SSNs depois da fronteira a checagem
@@ -558,6 +603,7 @@ func (t *ssnTranslator) begin(fwd *forwarder) {
 	defer t.mu.Unlock()
 	t.current = fwd
 	t.resync = true
+	t.newSource = true
 }
 
 // end tira fwd do slot (slot liberado). Depois disso nenhum forwarder
@@ -582,7 +628,7 @@ func (t *ssnTranslator) restart(fwd *forwarder) {
 	}
 }
 
-// forward traduz o SSN de pkt se fwd ainda for o forwarder do slot e diz se
+// forward traduz o SSN e o timestamp de pkt se fwd ainda for o forwarder do slot e diz se
 // o pacote deve ser escrito, descartado (anterior à fronteira atual) ou se o
 // forwarder foi substituído e deve parar.
 func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
@@ -615,9 +661,25 @@ func (t *ssnTranslator) forward(pkt *rtp.Packet, fwd *forwarder) forwardResult {
 		}
 	}
 
+	now := time.Now()
+	if t.newSource {
+		t.newSource = false
+		t.tsOffset = 0
+		if t.hasWritten {
+			gap := min(max(now.Sub(t.lastAt), minSourceGap), maxSourceGap)
+			ticks := gap.Milliseconds() * rtpClockRate(fwd.kind) / 1000
+			t.tsOffset = t.lastTS + uint32(ticks) - pkt.Header.Timestamp
+		}
+	}
+
 	pkt.Header.SequenceNumber = translated
+	pkt.Header.Timestamp += t.tsOffset
 	if !t.hasWritten || int16(translated-t.lastSSN) > 0 {
 		t.lastSSN = translated
+	}
+	if !t.hasWritten || int32(pkt.Header.Timestamp-t.lastTS) > 0 {
+		t.lastTS = pkt.Header.Timestamp
+		t.lastAt = now
 	}
 	t.hasWritten = true
 	return forwardWrite
