@@ -11,7 +11,6 @@ import (
 	"papo/internal/models"
 
 	"github.com/google/uuid"
-	"github.com/pion/rtcp"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 )
@@ -407,7 +406,7 @@ func (p *Peer) handleOffer(
 
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeOffer,
-		SDP:  sdp,
+		SDP:  withoutSimulcast(sdp),
 	}); err != nil {
 		// Não deixe um SDP rejeitado contaminar o estado.
 		p.mu.Lock()
@@ -591,11 +590,17 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		return
 	}
 
-	role, ok := p.activeMidRole[mid]
-	if !ok {
+	// O primeiro pacote pode chegar depois do offer que desligou a mídia. O pion
+	// não anuncia a track de novo, então ela é guardada para quando religarem; só
+	// o que está ligado é publicado. A exceção é outra m-line já ter assumido o
+	// papel: a track dela não pode ser trocada pela atrasada.
+	role, known := p.midRole[mid]
+	active, isActive := p.activeMidRole[mid]
+	if !known || ((!isActive || active != role) && hasRole(p.activeMidRole, role)) {
 		p.mu.Unlock()
 		return
 	}
+	epoch := p.publishEpoch[publishedKindOf(role)]
 
 	var newSSRC, oldSSRC uint32
 	var oldFanout *fanout
@@ -662,28 +667,32 @@ func (p *Peer) onIncomingTrack(track *webrtc.TrackRemote, mid string) {
 		}
 	}
 
-	switch role {
-	case roleAudio:
+	if role == roleAudio {
 		// P0: o active-speaker depende de ReadRTP. O reader precisa existir mesmo
 		// sem subscribers, senão scores/top-K nunca nascem.
 		_ = p.fanoutFor("audio", track)
 		p.room.syncAudio()
-	case roleCamera:
-		_ = p.fanoutFor("video", track)
-		// Só anuncia camera_on depois que a track está armazenada e portanto
-		// Subscribe(video) já pode passar em hasActiveTrack.
-		p.room.setPublishedKind(p, "video", true)
-		p.room.rebindPublishedTrack(p, "video", track)
-	case roleScreen:
-		_ = p.fanoutFor("screen", track)
-		// Mesmo contrato para screen share: o evento de estado passa a ser um
-		// sinal de "track pronta", não apenas intenção de publicar.
-		p.room.setPublishedKind(p, "screen", true)
-		p.room.rebindPublishedTrack(p, "screen", track)
-	case roleScreenAudio:
-		_ = p.fanoutFor("screen_audio", track)
-		p.room.setPublishedKind(p, "screen_audio", true)
-		p.room.rebindPublishedTrack(p, "screen_audio", track)
+		return
+	}
+	// Só anuncia depois que a track está armazenada, e portanto Subscribe já pode
+	// passar em hasActiveTrack: o evento de estado é um sinal de "track pronta",
+	// não apenas de intenção de publicar.
+	kind := publishedKindOf(role)
+	_ = p.fanoutFor(kind, track)
+	p.announceTrack(kind, epoch, track)
+}
+
+// announceTrack anuncia kind como publicado e religa os slots que o assinam, se
+// nada mudou desde epoch e track ainda é a do kind. A checagem roda sob o lock que
+// a parada usa: uma parada que chega depois desmarca, e uma que chegou antes vence.
+func (p *Peer) announceTrack(kind string, epoch uint64, track *webrtc.TrackRemote) {
+	current := false
+	p.room.changeState(p, func() bool {
+		current = !p.closed && p.publishEpoch[kind] == epoch && p.trackOfKindLocked(kind) == track
+		return current && p.setPublishedLocked(kind, true)
+	})
+	if current {
+		p.room.rebindPublishedTrack(p, kind, track)
 	}
 }
 
@@ -1641,28 +1650,11 @@ func (p *Peer) setAudioSet(
 	p.sendRouteUpdates(updates)
 }
 
-// sendPLI pede um keyframe ao publisher na troca de conteúdo de slot de vídeo
-// (D7). O PLI vai na PC do publisher, para o SSRC da track.
-func sendPLI(pc *webrtc.PeerConnection, track *webrtc.TrackRemote) {
-	if pc == nil || track == nil {
-		return
+// requestKeyframe pede ao peer um keyframe da track do fanout.
+func (p *Peer) requestKeyframe(f *fanout) {
+	if p != nil {
+		f.requestKeyframe(p.PC())
 	}
-	_ = pc.WriteRTCP([]rtcp.Packet{
-		&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())},
-	})
-}
-
-func (p *Peer) requestKeyframe(track *webrtc.TrackRemote) {
-	if p == nil || track == nil {
-		return
-	}
-
-	pc := p.PC()
-	if pc == nil {
-		return
-	}
-
-	sendPLI(pc, track)
 }
 
 // sendPLIBurst pede um keyframe e repete o pedido, mas só enquanto alguém ainda o
@@ -1672,7 +1664,7 @@ func sendPLIBurst(pc *webrtc.PeerConnection, fanout *fanout) {
 	if pc == nil || fanout == nil {
 		return
 	}
-	sendPLI(pc, fanout.track)
+	fanout.requestKeyframe(pc)
 	go func() {
 		for _, delay := range []time.Duration{250 * time.Millisecond, time.Second} {
 			time.Sleep(delay)
@@ -1681,7 +1673,7 @@ func sendPLIBurst(pc *webrtc.PeerConnection, fanout *fanout) {
 				!fanout.needsKeyframe() {
 				return
 			}
-			sendPLI(pc, fanout.track)
+			fanout.requestKeyframe(pc)
 		}
 	}()
 }
@@ -1705,29 +1697,23 @@ func (p *Peer) updateMediaIntent(cameraOn, screenSharing *bool) {
 	}
 }
 
-func (p *Peer) updatePublishedMedia(
-	cameraOn,
-	screenSharing,
-	screenAudio *bool,
-) (models.VoiceState, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	changed := false
-	if cameraOn != nil && p.cameraOn != *cameraOn {
-		p.cameraOn = *cameraOn
-		changed = true
+// setPublishedLocked marca o kind como publicado ou não e diz se mudou. Roda em
+// Room.changeState.
+func (p *Peer) setPublishedLocked(kind string, on bool) bool {
+	var published *bool
+	switch kind {
+	case "video":
+		published = &p.cameraOn
+	case "screen":
+		published = &p.screenSharing
+	case "screen_audio":
+		published = &p.screenAudio
+	default:
+		return false
 	}
-	if screenSharing != nil && p.screenSharing != *screenSharing {
-		p.screenSharing = *screenSharing
-		changed = true
-	}
-	if screenAudio != nil && p.screenAudio != *screenAudio {
-		p.screenAudio = *screenAudio
-		changed = true
-	}
-
-	return p.stateLocked(), changed
+	changed := *published != on
+	*published = on
+	return changed
 }
 
 // stateLocked monta o estado de voz do peer (o caller segura p.mu).
@@ -1748,23 +1734,6 @@ func (p *Peer) state() models.VoiceState {
 	return p.stateLocked()
 }
 
-// updateState atualiza o estado de voz (campos nil não mudam) e retorna o
-// estado resultante.
-func (p *Peer) updateState(muted, cameraOn, screenSharing *bool) models.VoiceState {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if muted != nil {
-		p.muted = *muted
-	}
-	if cameraOn != nil {
-		p.cameraOn = *cameraOn
-	}
-	if screenSharing != nil {
-		p.screenSharing = *screenSharing
-	}
-	return p.stateLocked()
-}
-
 // close fecha a PeerConnection e para o worker de renegociação (idempotente).
 func (p *Peer) close() {
 	p.mu.Lock()
@@ -1778,6 +1747,13 @@ func (p *Peer) close() {
 	p.pc = nil
 	audioSSRC := p.audioSSRC
 	p.audioSSRC = 0
+	// Os forwarders de quem sai param aqui: nos fanouts dos outros, eles
+	// continuariam copiando cada pacote até o publisher parar.
+	for _, pool := range [][]*slot{p.videoSlots, p.audioSlots, p.screenAudioSlots} {
+		for _, s := range pool {
+			s.release()
+		}
+	}
 	p.mu.Unlock()
 
 	// Encerra os fanouts (readers únicos das tracks) ANTES de fechar a PC:

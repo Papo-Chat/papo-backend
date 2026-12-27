@@ -65,12 +65,16 @@ type Signaler struct {
 	// signaling WebRTC (answer/ICE/erros), que pertence à conexão que originou
 	// — não pode vazar para outras abas/dispositivos do mesmo usuário.
 	SendToClient func(clientID string, event any)
+	// ClientAnswers diz se a conexão ainda responde. Pode levar alguns segundos.
+	// Nil: toda conexão registrada conta como viva.
+	ClientAnswers func(clientID string) bool
 	// BroadcastToUsers envia somente aos clientes cujo usuário está em allowed.
 	BroadcastToUsers func(allowed map[string]bool, event any)
 	// VoiceAudience retorna os usuários online autorizados a escutar os
 	// eventos de voz do canal (permissão connect_voice, via
-	// services.VoiceConnectors). Nil/erro vira mapa vazio (ninguém recebe).
-	VoiceAudience func(channelID string) map[string]bool
+	// services.VoiceConnectors). Um canal que não existe mais não tem
+	// audiência; um erro é temporário, e a sala tenta de novo.
+	VoiceAudience func(channelID string) (map[string]bool, error)
 }
 
 // Manager é o SFU embutido: estado efêmero de salas de voz em memória
@@ -84,6 +88,9 @@ type Manager struct {
 
 	mu    sync.RWMutex
 	rooms map[string]*Room
+	// events guarda a fila de cada canal que já teve sala. Não encolhe: são poucos
+	// bytes por canal de voz.
+	events map[string]*eventQueue
 
 	limiterMu sync.Mutex
 	limiters  map[string]*userLimiters
@@ -130,6 +137,7 @@ func NewManager(cfg *config.Config, s Signaler) *Manager {
 		cfg:       cfg,
 		signaler:  s,
 		rooms:     make(map[string]*Room),
+		events:    make(map[string]*eventQueue),
 		limiters:  make(map[string]*userLimiters),
 		userRooms: make(map[string]map[string]struct{}),
 		ssrcOwner: make(map[uint32]ssrcOwner),
@@ -148,25 +156,6 @@ func NewManager(cfg *config.Config, s Signaler) *Manager {
 // GetManager retorna o manager global (nil se o main.go ainda não o criou).
 func GetManager() *Manager {
 	return manager
-}
-
-// audience retorna a audiência autorizada do canal (usuários online com
-// permissão connect_voice — mesma regra de quem pode entrar na call).
-func (m *Manager) audience(channelID string) map[string]bool {
-	if m.signaler.VoiceAudience == nil {
-		return map[string]bool{}
-	}
-	return m.signaler.VoiceAudience(channelID)
-}
-
-// broadcastVoice envia um evento de voz aos leitores autorizados do canal.
-func (m *Manager) broadcastVoice(channelID string, event any) {
-	m.broadcastTo(m.audience(channelID), event)
-}
-
-// broadcastTo envia um evento de voz a uma audiência já computada.
-func (m *Manager) broadcastTo(allowed map[string]bool, event any) {
-	m.signaler.BroadcastToUsers(allowed, event)
 }
 
 // registerSSRC associa o SSRC de uma track de áudio recebida ao peer
@@ -260,7 +249,12 @@ func (m *Manager) createRoom(channelID string) *Room {
 	if existing := m.rooms[channelID]; existing != nil {
 		return existing
 	}
-	room := newRoom(m, channelID)
+	events := m.events[channelID]
+	if events == nil {
+		events = &eventQueue{}
+		m.events[channelID] = events
+	}
+	room := newRoom(m, channelID, events)
 	m.rooms[channelID] = room
 	return room
 }
@@ -314,7 +308,11 @@ func (m *Manager) Join(channelID, userID, clientID string, want ReceiveSlotsRequ
 	if err := m.checkSignal(userID); err != nil {
 		return err
 	}
-	if err := m.reserveUserRoom(userID, channelID); err != nil {
+	err := m.reserveUserRoom(userID, channelID)
+	if errors.Is(err, ErrVoiceAlreadyInRoom) && m.removeDeadSessions(userID, clientID) {
+		err = m.reserveUserRoom(userID, channelID)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -338,6 +336,33 @@ func (m *Manager) Join(channelID, userID, clientID string, want ReceiveSlotsRequ
 		}
 		return nil
 	}
+}
+
+// removeDeadSessions tira da call as entradas do usuário cuja conexão não responde
+// mais e diz se tirou alguma. Quem troca de rede volta por outra conexão enquanto a
+// antiga ainda parece aberta, e ficaria sem entrar até o ICE dela falhar, uns 30 s
+// depois. Uma conexão que responde é outro aparelho em uso: ela fica.
+func (m *Manager) removeDeadSessions(userID, clientID string) bool {
+	if m.signaler.ClientAnswers == nil {
+		return false
+	}
+	removed := false
+	for _, channelID := range m.UserVoiceChannels(userID) {
+		room := m.getRoom(channelID)
+		if room == nil {
+			continue
+		}
+		peer := room.peer(userID)
+		if peer == nil {
+			continue
+		}
+		if owner := peer.ownerClientID(); owner == clientID || m.signaler.ClientAnswers(owner) {
+			continue
+		}
+		room.removePeer(peer)
+		removed = true
+	}
+	return removed
 }
 
 func (m *Manager) clientPeer(channelID, userID, clientID string) (*Room, *Peer, error) {
@@ -440,13 +465,24 @@ func (m *Manager) ClientOffer(channelID, userID, clientID, sdp string) error {
 	cameraOn, screenOn := peer.mediaIntent()
 
 	return peer.enqueue(func() error {
-		return peer.handleOffer(
+		return refusedSDP(peer.handleOffer(
 			clientID,
 			sdp,
 			cameraOn,
 			screenOn,
-		)
+		))
 	})
+}
+
+// refusedSDP dá o código voice-invalid-sdp a uma SDP que passou na validação e o
+// pion recusou. Sem código, o erro chegava como voice-not-found, que os clientes
+// ignoram, e quem mandou o offer esperava uma resposta que não vinha.
+func refusedSDP(err error) error {
+	if err == nil || voiceErrorCode(err) != "" {
+		return err
+	}
+	utils.Warnf("webrtc: SDP recusada: %v", err)
+	return ErrVoiceInvalidSDP
 }
 
 // ClientAnswer processa a resposta SDP do cliente a uma renegociação
@@ -462,7 +498,7 @@ func (m *Manager) ClientAnswer(channelID, userID, clientID, sdp string) error {
 	if err := validateSDP(sdp, m.cfg, false); err != nil {
 		return err
 	}
-	return peer.enqueue(func() error { return peer.handleAnswer(sdp) })
+	return peer.enqueue(func() error { return refusedSDP(peer.handleAnswer(sdp)) })
 }
 
 // AddICECandidate entrega um candidate trickle de ICE do cliente.
@@ -654,6 +690,18 @@ func (m *Manager) UserOffline(userID string) {
 	m.limiterMu.Lock()
 	delete(m.limiters, userID)
 	m.limiterMu.Unlock()
+}
+
+// RecheckAccess tira das calls quem perdeu connect_voice. Chame depois de mudar
+// permissões: do canal, ou de todos com channelID vazio. Não espera a checagem.
+func (m *Manager) RecheckAccess(channelID string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for id, room := range m.rooms {
+		if channelID == "" || id == channelID {
+			room.recheckAccess()
+		}
+	}
 }
 
 // DestroyRoom destrói a sala de voz do canal (canal de voz excluído): fecha

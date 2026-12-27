@@ -384,6 +384,23 @@ func (h *Hub) SendToClient(clientID string, event any) {
 	}
 }
 
+// ClientAnswers diz se a conexão ainda responde, e encerra a que não responde. Uma
+// rede que cai sem avisar deixa a conexão registrada até o pongWait vencer. Pode
+// levar answerWait: não chame da goroutine do Hub.
+func (h *Hub) ClientAnswers(clientID string) bool {
+	for c := range h.Clients() {
+		if c.clientID != clientID {
+			continue
+		}
+		if c.answers(answerWait) {
+			return true
+		}
+		utils.Infof("websocket: conexão sem resposta encerrada (user=%s)", c.userID)
+		c.conn.Close()
+	}
+	return false
+}
+
 // broadcastExcept serializa o evento uma única vez e o envia a todos os
 // clientes registrados, exceto o informado.
 func (h *Hub) broadcastExcept(event any, exclude *Client) {

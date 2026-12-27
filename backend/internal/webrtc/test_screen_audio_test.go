@@ -172,7 +172,7 @@ func TestScreenAudioRoutesKindAndRelease(t *testing.T) {
 		events <- event
 	}
 
-	room := &Room{m: m, channelID: "voice-channel", peers: map[string]*Peer{}}
+	room := &Room{m: m, events: &eventQueue{}, channelID: "voice-channel", peers: map[string]*Peer{}}
 	pub := &Peer{userID: "streamer"}
 	room.peers["streamer"] = pub
 	sub := &Peer{
@@ -570,6 +570,7 @@ func newVoiceTestHarness(t *testing.T) *voiceTestHarness {
 	}
 	m.api = api
 	t.Cleanup(m.Shutdown)
+	t.Cleanup(func() { settleAll(t, m) })
 
 	h := &voiceTestHarness{
 		t:          t,

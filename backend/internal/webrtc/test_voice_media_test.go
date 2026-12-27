@@ -3,6 +3,7 @@ package webrtc
 import (
 	"encoding/binary"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -360,6 +361,35 @@ func TestSubscribingAsksForOneKeyframe(t *testing.T) {
 	}
 }
 
+// Muitos espectadores pedindo keyframes viram um pedido por intervalo, e o último
+// não se perde: quem pediu logo depois de um keyframe sair ainda precisa de outro.
+func TestKeyframeRequestsAreSpaced(t *testing.T) {
+	h, a, _, pub, _ := cameraRoom(t)
+	plis := countPLIs(pub)
+	peer := h.m.getRoom(h.channel).peer(a.userID)
+	peer.mu.Lock()
+	f := peer.fanouts["video"]
+	peer.mu.Unlock()
+
+	const span = 1200 * time.Millisecond
+	for start := time.Now(); time.Since(start) < span; time.Sleep(5 * time.Millisecond) {
+		peer.requestKeyframe(f)
+	}
+	time.Sleep(2 * keyframeSpacing)
+	if got, most := plis.Load(), int64(span/keyframeSpacing)+2; got < 3 || got > most {
+		t.Fatalf("%d keyframes pedidos em %v, esperado de 3 a %d", got, span, most)
+	}
+
+	time.Sleep(keyframeSpacing)
+	plis.Store(0)
+	peer.requestKeyframe(f)
+	peer.requestKeyframe(f)
+	time.Sleep(3 * keyframeSpacing)
+	if got := plis.Load(); got != 2 {
+		t.Fatalf("%d keyframes pedidos por dois pedidos seguidos, esperado 2: um na hora e um no fim do intervalo", got)
+	}
+}
+
 // countPLIs conta os keyframes que o SFU pede a quem publica.
 func countPLIs(pub *publication) *atomic.Int64 {
 	count := &atomic.Int64{}
@@ -377,4 +407,40 @@ func countPLIs(pub *publication) *atomic.Int64 {
 		}
 	}()
 	return count
+}
+
+// Um offer que só o pion recusa volta como voice-invalid-sdp: com
+// voice-not-found o cliente continuaria esperando o voice_answer.
+func TestRefusedOfferSaysSo(t *testing.T) {
+	h := newVoiceTestHarness(t)
+	a := h.joinCurrent("user-a")
+	offer, err := a.pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	var kept []string
+	for line := range strings.SplitSeq(offer.SDP, "\r\n") {
+		if !strings.HasPrefix(line, "a=ice-ufrag:") {
+			kept = append(kept, line)
+		}
+	}
+	if err := h.m.ClientOffer(h.channel, a.userID, a.clientID, strings.Join(kept, "\r\n")); err != nil {
+		t.Fatalf("ClientOffer: %v", err)
+	}
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case event := <-a.events:
+			refused, ok := event.(VoiceError)
+			if !ok {
+				continue
+			}
+			if refused.Code != CodeVoiceInvalidSDP || refused.Message != ErrVoiceInvalidSDP.Error() {
+				t.Fatalf("erro = %+v, esperado %s", refused, CodeVoiceInvalidSDP)
+			}
+			return
+		case <-timeout:
+			t.Fatal("o offer recusado ficou sem resposta")
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"papo/internal/models"
 	"papo/internal/storage"
 	"papo/internal/utils"
+	"papo/internal/webrtc"
 )
 
 // ErrInvalidChannelType indica que o canal existe mas não é um canal de voz.
@@ -46,6 +47,15 @@ func CanConnectVoice(ctx context.Context, channelID, userID string) error {
 	}
 
 	return nil
+}
+
+// recheckVoiceAccess tira das calls quem perdeu connect_voice numa mudança de
+// permissões do canal, ou das roles com channelID vazio. Sem isso, quem perdeu o
+// acesso continuava ouvindo e falando até sair.
+func recheckVoiceAccess(channelID string) {
+	if m := webrtc.GetManager(); m != nil {
+		m.RecheckAccess(channelID)
+	}
 }
 
 // VoiceConnectors retorna quais dos usuários informados podem entrar em

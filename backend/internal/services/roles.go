@@ -144,6 +144,8 @@ func DeleteRole(ctx context.Context, actorID, roleID string) error {
 		return err
 	}
 
+	recheckVoiceAccess("")
+
 	RecordAudit(ctx, AuditEntry{
 		ActorID:    actorID,
 		Action:     ActionRoleDelete,
@@ -235,6 +237,8 @@ func RemoveUserRole(ctx context.Context, actorID, userID, roleID string) error {
 		}
 		return err
 	}
+
+	recheckVoiceAccess("")
 
 	RecordAudit(ctx, AuditEntry{
 		ActorID:      actorID,

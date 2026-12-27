@@ -507,7 +507,7 @@ func (d *downlink) tick(now time.Time) {
 	if resumed != nil {
 		d.changed()
 		// Uma tela parada não manda nada até alguém pedir um keyframe.
-		resumed.owner.requestKeyframe(resumed.fanout.track)
+		resumed.owner.requestKeyframe(resumed.fanout)
 	}
 }
 
