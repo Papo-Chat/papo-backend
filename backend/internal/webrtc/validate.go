@@ -32,9 +32,10 @@ func validateSDP(sdpStr string, cfg *config.Config, checkCodec bool) error {
 	}
 
 	// Teto de m-lines: as m-lines do peer (áudio + vídeo + screen + áudio da
-	// tela, no máx. 4) + os slots pré-alocados (N vídeo + K áudio + S áudio de
-	// tela). Mais que isso é injeção de m-lines extras.
-	maxMlines := 4 + cfg.VoiceVideoSlots + cfg.VoiceAudioSlots + cfg.VoiceScreenAudioSlots
+	// tela, no máx. 4) + os slots que um cliente pode pedir (N vídeo + K áudio +
+	// S áudio de tela). Mais que isso é injeção de m-lines extras.
+	limit := maxReceiveSlots(cfg)
+	maxMlines := 4 + limit.Video + limit.Audio + limit.ScreenAudio
 	if len(desc.MediaDescriptions) > maxMlines {
 		return ErrVoiceInvalidSDP
 	}
@@ -56,6 +57,25 @@ func mediaPublishes(media *sdp.MediaDescription) bool {
 	}
 	// RFC: ausência de direction equivale a sendrecv.
 	return true
+}
+
+// receivingMIDs retorna os mids das m-lines em que o autor da SDP recebe.
+func receivingMIDs(sdpStr string) map[string]bool {
+	var desc sdp.SessionDescription
+	if err := desc.UnmarshalString(normalizeSDP(sdpStr)); err != nil {
+		return nil
+	}
+	receiving := make(map[string]bool)
+	for _, media := range desc.MediaDescriptions {
+		mid := mediaMID(media)
+		if mid == "" {
+			continue
+		}
+		_, sendOnly := media.Attribute("sendonly")
+		_, inactive := media.Attribute("inactive")
+		receiving[mid] = !sendOnly && !inactive
+	}
+	return receiving
 }
 
 // checkVideoCodec verifica se a m-line de vídeo do offer contém o codec da

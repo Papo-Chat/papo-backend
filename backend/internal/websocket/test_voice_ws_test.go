@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"testing"
 	"time"
 
@@ -159,6 +160,29 @@ func TestVoiceJoinForbidden(t *testing.T) {
 	event := readVoiceEvent(t, conn, "error")
 	if event.Code == nil || *event.Code != "voice-forbidden" {
 		t.Errorf("esperava código 'voice-forbidden', obtive %+v", event)
+	}
+}
+
+// TestVoiceJoinNegotiatesReceiveSlots: o pedido do voice_join volta combinado no
+// voice_joined, e um pedido inválido não entra na sala.
+func TestVoiceJoinNegotiatesReceiveSlots(t *testing.T) {
+	owner := newTestUser(t)
+	_, channel := newVoiceTestServerChannel(t, &owner.ID)
+	user := newTestUser(t)
+
+	hub := newWSHub(t)
+	srv := newWSTestServer(t, hub, nil)
+	setupVoiceManager(t, hub) // 6 vídeos, 4 microfones, sem áudio de tela
+	conn := srv.dial(t, user.ID)
+
+	sendRaw(t, conn, `{"type":"voice_join","channel_id":"`+channel.ID+`","receive_slots":{"audio":-1}}`)
+	readVoiceEvent(t, conn, "error")
+
+	sendRaw(t, conn, `{"type":"voice_join","channel_id":"`+channel.ID+`","receive_slots":{"video":100,"audio":2}}`)
+	event := readVoiceEvent(t, conn, "voice_joined")
+	want := map[string]int{"video": 6, "audio": 2, "screen_audio": 0}
+	if !maps.Equal(event.ReceiveSlots, want) {
+		t.Fatalf("receive_slots = %v, esperado %v", event.ReceiveSlots, want)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"papo/internal/models"
+	"papo/internal/webrtc"
 )
 
 // EventType identifica o tipo de um evento WebSocket.
@@ -101,6 +102,8 @@ type HeartbeatInbound struct {
 type VoiceJoinInbound struct {
 	Type      EventType `json:"type"`
 	ChannelID string    `json:"channel_id"`
+	// Quantas faixas o cliente quer receber ao mesmo tempo (opcional).
+	ReceiveSlots webrtc.ReceiveSlotsRequest `json:"receive_slots"`
 }
 
 // VoiceLeaveInbound pede a saída explícita do usuário da sala de voz.
