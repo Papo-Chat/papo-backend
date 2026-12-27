@@ -361,6 +361,9 @@ func (r *Room) tick() {
 	for _, s := range syncs {
 		s.apply()
 	}
+	for _, view := range views {
+		view.peer.measuredLink().tick(now)
+	}
 
 	if topKChanged {
 		r.m.broadcastVoice(r.channelID, ActiveSpeakerUpdate{

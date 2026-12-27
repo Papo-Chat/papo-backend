@@ -343,7 +343,7 @@ func TestCollectOfferSSRCsAndRemoteCollisionRotatesActiveVideoSlot(t *testing.T)
 	if routesEvent.Routes[1].RTPRouteID != csrcB {
 		t.Fatalf("slot 1 (não colidente) mudou de %#x para %#x", csrcB, routesEvent.Routes[1].RTPRouteID)
 	}
-	if len(plis) != 1 || plis[0].owner != pubA || plis[0].track != pubA.videoTrack {
+	if len(plis) != 1 || plis[0].owner != pubA || plis[0].fanout.track != pubA.videoTrack {
 		t.Fatalf("alvos de PLI = %#v, esperado apenas pubA", plis)
 	}
 
@@ -442,7 +442,7 @@ func (f *dropSeqOnceFactory) NewInterceptor(_ string) (interceptor.Interceptor, 
 
 // TestVideoRouteCSRCPreservedThroughDefaultInterceptorsAndNACK verifica em uma
 // PeerConnection real do Pion com RegisterDefaultInterceptors (NACK responder,
-// NACK generator, TWCC e GCC) que:
+// NACK generator e TWCC) que:
 //   - forwarder.writeRTP preserva CC=1 e CSRC[0]==routeID na ponta receptora;
 //   - o overhead no fio é exatamente 4 bytes (1 CSRC, sem extensão customizada);
 //   - um pacote descartado na primeira transmissão é recuperado via RTCP NACK
